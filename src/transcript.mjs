@@ -4,6 +4,7 @@ import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
 import { stripInjectedMemory, unwrapUserRequest } from "./redact.mjs";
+import { DEFAULT_TOOL_DIGEST_MAX_CHARS, renderToolDigest, summarizeToolCall } from "./tool-digest.mjs";
 
 const IN_PROGRESS_STATUSES = new Set(["PENDING", "QUEUED", "WAITING", "RUNNING", "GENERATING"]);
 
@@ -119,10 +120,39 @@ export function latestCheckpointStep(jsonl) {
  * Extract finished user & assistant turns strictly after `afterStep`.
  * Skips non-DONE background GENERIC/tool steps so they never stall the cursor,
  * while pausing before in-flight USER_INPUT / PLANNER_RESPONSE steps at the tail.
+ *
+ * With `includeTools` (default), the assistant's tool activity between text turns is condensed into
+ * `role: "tool"` turns (commands + exit codes + short output, file paths, user answers) so extraction can
+ * see what was actually run. Each PLANNER_RESPONSE's `tool_calls` map positionally onto the result steps
+ * that follow it.
  */
-export function extractIncrementalTurns(jsonl, afterStep = -1) {
+export function extractIncrementalTurns(
+  jsonl,
+  afterStep = -1,
+  { includeTools = true, toolDigestMaxChars = DEFAULT_TOOL_DIGEST_MAX_CHARS } = {},
+) {
   const turns = [];
   let lastStep = afterStep;
+  let toolEntries = [];
+  let toolStartStep = null;
+  let openCalls = [];
+
+  const settleOpenCalls = () => {
+    // Calls whose result step never arrived (interrupted turn) are still worth recording as attempted.
+    for (const call of openCalls) {
+      const entry = summarizeToolCall(call, null);
+      if (entry) toolEntries.push(entry);
+    }
+    openCalls = [];
+  };
+  const flushTools = () => {
+    settleOpenCalls();
+    const content = stripInjectedMemory(renderToolDigest(toolEntries, toolDigestMaxChars));
+    if (content) turns.push({ stepIndex: toolStartStep, role: "tool", content });
+    toolEntries = [];
+    toolStartStep = null;
+  };
+
   for (const step of parseJsonlSteps(jsonl)) {
     const index = Number(step.step_index);
     if (!Number.isInteger(index) || index <= afterStep) continue;
@@ -132,6 +162,10 @@ export function extractIncrementalTurns(jsonl, afterStep = -1) {
 
     if (!isUser && !isAssistant) {
       lastStep = index;
+      if (includeTools && step.type === "GENERIC" && openCalls.length > 0) {
+        const entry = summarizeToolCall(openCalls.shift(), step);
+        if (entry) toolEntries.push(entry);
+      }
       continue;
     }
 
@@ -143,6 +177,7 @@ export function extractIncrementalTurns(jsonl, afterStep = -1) {
     if (step.status && step.status !== "DONE") continue;
 
     const content = isUser ? unwrapUserRequest(step.content) : stripInjectedMemory(step.content);
+    if (includeTools && (isUser || content)) flushTools();
     if (content) {
       turns.push({
         stepIndex: index,
@@ -150,7 +185,16 @@ export function extractIncrementalTurns(jsonl, afterStep = -1) {
         content,
       });
     }
+    if (includeTools && isAssistant) {
+      settleOpenCalls();
+      const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+      if (calls.length > 0) {
+        openCalls = [...calls];
+        if (toolStartStep === null) toolStartStep = index;
+      }
+    }
   }
+  if (includeTools) flushTools();
   return { turns, lastStep };
 }
 

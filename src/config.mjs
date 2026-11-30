@@ -22,6 +22,9 @@ export const DEFAULT_CONFIG = {
   deepWorkSteps: 6,
   // Sweep leftover pending turns from idle same-project conversations older than N minutes
   staleCursorMinutes: 15,
+  // Include a condensed digest of the assistant's tool activity (commands, exit codes, short output, file paths)
+  // in extraction input, so infra/commands/pitfalls that only appear in tool calls can be remembered
+  extractToolActivity: true,
   // Minimum combined turn chars before batch/deep-work extraction triggers
   minChars: 120,
   // Flush leftover pending turns older than this many minutes on next Stop

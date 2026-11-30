@@ -22,6 +22,13 @@ const BEARER_PATTERN = /(Bearer\s+)[A-Za-z0-9._~+/-]{20,}=*/gi;
 const ASSIGNED_SECRET_PATTERN =
   /((?:["']?)(?:api[_-]?key|access[_-]?token|auth[_-]?token|refresh[_-]?token|client[_-]?secret|secret[_-]?key|secret|token|password|passwd|csrf[_-]?token)(?:["']?)\s*[:=]\s*)(["']?)([A-Za-z0-9._~+/!@#$%^&*-]{8,})(\2)/gi;
 
+// CLI secrets that show up in recorded shell commands: `--password hunter2`, `sshpass -p 'x'`, `https://user:pass@host`
+const CLI_FLAG_SECRET_PATTERN =
+  /((?:^|\s)--?(?:password|passwd|pass|token|secret|api[_-]?key|auth[_-]?token|access[_-]?token)\s+)(["']?)([^\s"']{4,})(\2)/gi;
+const SSHPASS_PATTERN = /(\bsshpass\s+-p\s*)(["']?)([^\s"']+)(\2)/g;
+const URL_CREDENTIALS_PATTERN = /(\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:)([^\s@/]{3,})(@)/gi;
+const SECRET_PLACEHOLDER = /^(?:\[?REDACTED\]?|YOUR_.*|<[^>]+>|\$\{[^}]+\}|\$[A-Za-z0-9_]+|\*+|x{3,}|null|true|false|undefined)$/i;
+
 /** Remove any injected <antigravity-mem> context block from text. */
 export function stripInjectedMemory(text) {
   return String(text || "").replace(INJECTED_MEMORY_BLOCK, "").trim();
@@ -48,6 +55,13 @@ export function redactSecrets(text) {
     }
     return `${prefix}${openQuote}[REDACTED]${closeQuote}`;
   });
+  const redactValue = (full, prefix, openQuote, value, closeQuote) =>
+    SECRET_PLACEHOLDER.test(value) ? full : `${prefix}${openQuote}[REDACTED]${closeQuote}`;
+  out = out.replace(CLI_FLAG_SECRET_PATTERN, redactValue);
+  out = out.replace(SSHPASS_PATTERN, redactValue);
+  out = out.replace(URL_CREDENTIALS_PATTERN, (full, prefix, value, at) =>
+    SECRET_PLACEHOLDER.test(value) ? full : `${prefix}[REDACTED]${at}`,
+  );
   return out;
 }
 

@@ -10,7 +10,7 @@ export function formatTurnsWithCount(turns, maxChars = MAX_TRANSCRIPT_CHARS) {
   let total = 0;
   let includedCount = 0;
   for (const turn of turns || []) {
-    const role = turn.role === "user" ? "USER" : "ASSISTANT";
+    const role = turn.role === "user" ? "USER" : turn.role === "tool" ? "TOOL ACTIVITY" : "ASSISTANT";
     const text = redactSecrets(turn.content).slice(0, 4000);
     const entry = `### ${role}\n${text}`;
     // Always include at least one turn so a single oversized message never stalls the queue.

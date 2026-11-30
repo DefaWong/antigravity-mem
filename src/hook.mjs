@@ -193,7 +193,7 @@ export async function handleHookEvent(
     if (input?.continuationActive) {
       const jsonl = readTranscriptSync(input.transcriptPath);
       const prevLastStep = Number(cursor.lastStep ?? -1);
-      const { lastStep } = extractIncrementalTurns(jsonl, prevLastStep);
+      const { lastStep } = extractIncrementalTurns(jsonl, prevLastStep, { includeTools: false });
       if (lastStep > prevLastStep) {
         await atomicWriteJson(
           cursorFile,
@@ -216,7 +216,9 @@ export async function handleHookEvent(
 
     const jsonl = readTranscriptSync(input.transcriptPath);
     const prevLastStep = Number(cursor.lastStep ?? -1);
-    const { turns: newTurns, lastStep } = extractIncrementalTurns(jsonl, prevLastStep);
+    const { turns: newTurns, lastStep } = extractIncrementalTurns(jsonl, prevLastStep, {
+      includeTools: config.extractToolActivity !== false,
+    });
     const stepDelta = Math.max(0, lastStep - prevLastStep);
     const effectiveStepDelta = Math.max(Number(cursor.pendingStepDelta || 0), stepDelta);
 

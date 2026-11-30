@@ -252,7 +252,9 @@ export async function processStopJob(
 
     const jsonl = await readFile(transcriptPath, "utf8").catch(() => "");
     const prevLastStep = Number(cursor.lastStep ?? -1);
-    const { turns: newTurns, lastStep } = extractIncrementalTurns(jsonl, prevLastStep);
+    const { turns: newTurns, lastStep } = extractIncrementalTurns(jsonl, prevLastStep, {
+      includeTools: config.extractToolActivity !== false,
+    });
     const stepDelta = Math.max(0, lastStep - prevLastStep);
     const effectiveStepDelta = Math.max(Number(cursor.pendingStepDelta || 0), stepDelta);
 

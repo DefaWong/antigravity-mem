@@ -11,6 +11,13 @@ Lightweight, local-first, zero-dependency Markdown auto-memory & Auto Dream plug
   - `mcp_config.json` (`src/mcp-server.mjs`): zero-dependency Stdio MCP server strictly scoped to `~/.antigravity-mem/` (`memory_read`, `memory_search`, `memory_write`, `memory_delete`, `memory_status`, `memory_dream_snapshot`) with automatic secret redaction
   - `Stop`: smart fallback — skips if the model already called `memory_write` this turn; otherwise triggers silent `agy -p` (CLI) when available, or queues pending turns (and optionally launches a non-blocking background `flash` subagent in Desktop App when `stopFallback: true`) when turns accumulate or explicit remember cues appear
 
+## Slash Commands
+
+- `/memory` — Inspect, search, remember, or forget stored memories (also auto-invocable by the agent)
+- `/memory-status` — One-call plugin health, memory file stats, pending queue count, Auto Dream readiness, and recent logs
+- `/memory-sync` — Extract durable memories from queued pending turns (ideal when `stopFallback: false`) and clear processed batches
+- `/memory-dream` — Run Auto Dream consolidation with automatic rollback snapshot backup
+
 ## Storage Layout (`~/.antigravity-mem/`)
 
 Override with `ANTIGRAVITY_MEM_DATA_DIR`.

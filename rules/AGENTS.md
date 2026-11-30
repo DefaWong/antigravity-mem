@@ -27,4 +27,4 @@ Write discipline:
 
 ## Background Sync & Auto Dream
 - If a `<antigravity-mem>` Auto Dream hint or a `[antigravity-mem]` continuation notice asks you to launch a background `flash` subagent via `invoke_subagent`, launch it with the exact prompt (preserving `<!-- ANTIGRAVITY_MEM_INTERNAL -->`) and do not block the user waiting for it.
-- For manual memory inspection, search, or Auto Dream consolidation, use the `memory` skill.
+- For manual memory inspection, search, or edits, use the `memory` skill (users can also invoke `/memory-status`, `/memory-sync`, and `/memory-dream`).

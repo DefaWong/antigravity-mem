@@ -12,8 +12,8 @@ export const DEFAULT_CONFIG = {
   extractModel: "flash",
   // AGY model alias for Auto Dream consolidation
   dreamModel: "flash",
-  // Allow AGY App Stop hook to request a background Flash subagent when turns accumulate without memory_write
-  stopFallback: true,
+  // Opt-in: allow AGY App Stop hook to request a background Flash subagent when turns accumulate without memory_write
+  stopFallback: false,
   // Allow SessionStart hook to attach an Auto Dream reminder when thresholds are met
   dreamHintOnSessionStart: true,
   // Trigger extraction fallback every N accumulated user turns (explicit remember keywords bypass this)

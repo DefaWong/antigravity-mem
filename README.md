@@ -9,7 +9,7 @@ Lightweight, local-first, zero-dependency Markdown auto-memory & Auto Dream plug
   - `SessionStart` / `PreInvocation`: instant (<10ms) local Markdown recall & post-compaction re-injection
   - `rules/AGENTS.md`: teaches the agent when to recall topics on demand and when to proactively persist durable memory
   - `mcp_config.json` (`src/mcp-server.mjs`): zero-dependency Stdio MCP server strictly scoped to `~/.antigravity-mem/` (`memory_read`, `memory_search`, `memory_write`, `memory_delete`, `memory_status`, `memory_dream_snapshot`) with automatic secret redaction
-  - `Stop`: smart fallback — skips if the model already called `memory_write` this turn; otherwise triggers silent `agy -p` (CLI) or a non-blocking background `flash` subagent (Desktop App) when turns accumulate or explicit remember cues appear
+  - `Stop`: smart fallback — skips if the model already called `memory_write` this turn; otherwise triggers silent `agy -p` (CLI) when available, or queues pending turns (and optionally launches a non-blocking background `flash` subagent in Desktop App when `stopFallback: true`) when turns accumulate or explicit remember cues appear
 
 ## Storage Layout (`~/.antigravity-mem/`)
 
@@ -54,7 +54,7 @@ No configuration is needed out of the box. Override any defaults if desired:
 {
   "extractModel": "flash",
   "dreamModel": "flash",
-  "stopFallback": true,
+  "stopFallback": false,
   "dreamHintOnSessionStart": true,
   "batchTurns": 4,
   "dreamMinHours": 24,

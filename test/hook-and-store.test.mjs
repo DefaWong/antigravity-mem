@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
-import { getPaths } from "../src/config.mjs";
+import { DEFAULT_CONFIG, getPaths } from "../src/config.mjs";
 import { handleHookEvent } from "../src/hook.mjs";
 import { INTERNAL_SENTINEL, registerInternalSession } from "../src/internal-guard.mjs";
 import { resolveProject } from "../src/project.mjs";
@@ -195,7 +195,10 @@ test("SessionStart injects memory with cwd hints, PreInvocation reinjects after 
       { conversationId: "conv-dream-hint", cwd: repoDir, transcriptPath: dreamHintTranscript, terminationReason: "NO_TOOL_CALL" },
       { env, spawnWorker: fakeSpawn, detectBackend: () => null },
     );
-    assert.equal(notInternal.decision, "continue");
+    // Default stopFallback is false: returns {} (no continuation) while still queuing pending turns (not skipped as internal).
+    assert.equal(DEFAULT_CONFIG.stopFallback, false);
+    assert.deepEqual(notInternal, {});
+    assert.equal(listPendingBatchesSync(paths, project.key).length, 1);
 
     await registerInternalSession(paths.internalSessionsFile, "worker-2");
     assert.deepEqual(
@@ -254,7 +257,8 @@ test("SessionStart injects memory with cwd hints, PreInvocation reinjects after 
     assert.doesNotMatch(secretCursorRaw, /topsecret999/);
     assert.doesNotMatch(secretCursorRaw, /hidden/);
 
-    // 7. Explicit "记住" in AGY Desktop App creates per-batch pending file with batchId (without overwriting earlier batch!)
+    // 7. With stopFallback enabled, explicit "记住" in AGY Desktop App creates per-batch pending file with batchId (without overwriting earlier batch!)
+    writeFileSync(paths.configFile, JSON.stringify({ stopFallback: true }));
     const appFallback = await handleHookEvent(
       "stop",
       { conversationId: "conv-2", cwd: repoDir, transcriptPath: rememberTranscript, terminationReason: "NO_TOOL_CALL" },

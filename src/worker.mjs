@@ -328,7 +328,7 @@ export async function processStopJob(
 
     let patch;
     try {
-      patch = parseJsonResponse(result.output);
+      patch = parseJsonResponse(result.output, { additiveOnly: true });
     } catch (err) {
       await atomicWriteJson(cursorFile, updatedCursor, { dataDir: paths.dataDir });
       await logger.error("extract_parse_failed", err, { projectKey: project.key, conversationId });
@@ -379,6 +379,7 @@ export async function processStopJob(
       turnsRemaining: remainingTurns.length,
       noop: patch.noop,
       reason: patch.reason,
+      ...(patch.ignoredRewrite ? { ignoredRewrite: true } : {}),
       applied,
     });
 

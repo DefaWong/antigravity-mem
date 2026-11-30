@@ -18,7 +18,8 @@ Consolidate and tidy long-term Markdown memory for the active project safely wit
    - Call `memory_dream_snapshot(cwd="<active workspace path>")` (`complete=false`) before making any edits, and note the returned `snapshotDir`.
 3. **Consolidate carefully**:
    - Deduplicate overlapping entries and resolve contradictions (prefer newer facts).
-   - Keep `MEMORY.md` crisp, scannable, and `<= 160` lines; move bulky details into focused lowercase kebab-case `topics/*.md` files and link them under `## Topic Index`.
+   - Keep `MEMORY.md` crisp, scannable, and `<= 160` lines; move bulky details into focused lowercase kebab-case `topics/*.md` files (one subject each, split catch-all topics) and fold any `## Recent Additions` bullets into the right sections.
+   - Give every topic you write an accurate one-line `description`; the `## Topic Index` is regenerated from those descriptions, so do not edit it by hand.
    - Keep `user.md <= 100` lines and strictly cross-project (move project-specific facts into `MEMORY.md`).
    - **Never** drop concrete, still-useful commands, infra details, pitfalls, decisions, or user preferences just to shorten text.
    - **Never** store secrets, tokens, passwords, or private credentials.

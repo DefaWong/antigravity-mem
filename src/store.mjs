@@ -651,6 +651,145 @@ export async function searchMemories(paths, project, query, { includeAllProjects
   return hits.slice(0, Math.max(1, Math.min(50, Number(limit) || 20)));
 }
 
+const FRONTMATTER_RE = /^---\r?\n([\s\S]*?)\r?\n---[ \t]*(?:\r?\n|$)/;
+const TOPIC_INDEX_HEADING = "## Topic Index";
+const RECENT_ADDITIONS_HEADING = "## Recent Additions";
+
+function cleanDescription(value) {
+  return redactSecrets(String(value || ""))
+    .replace(/\s+/g, " ")
+    .trim()
+    .slice(0, 200);
+}
+
+/** Split a topic file into flat `key: value` frontmatter and its Markdown body. */
+export function parseTopicFile(text) {
+  const raw = String(text || "");
+  const match = raw.match(FRONTMATTER_RE);
+  if (!match) return { meta: {}, body: raw };
+  const meta = {};
+  for (const line of match[1].split(/\r?\n/)) {
+    if (!line.trim()) continue;
+    const kv = line.match(/^([A-Za-z][\w-]*):\s*(.*)$/);
+    // A leading `---` block with anything but `key: value` lines is ordinary Markdown (a horizontal rule), not frontmatter.
+    if (!kv) return { meta: {}, body: raw };
+    meta[kv[1]] = kv[2].trim().replace(/^(["'])(.*)\1$/, "$2");
+  }
+  return { meta, body: raw.slice(match[0].length) };
+}
+
+export function formatTopicFile(meta, body) {
+  const entries = Object.entries(meta || {}).filter(([, v]) => String(v || "").trim());
+  const text = `${String(body || "").trim()}\n`;
+  if (entries.length === 0) return text;
+  return `---\n${entries.map(([k, v]) => `${k}: ${String(v).replace(/\s+/g, " ").trim()}`).join("\n")}\n---\n\n${text}`;
+}
+
+/**
+ * Compose the next content of a topic file. Each topic file is one self-describing memory:
+ * a one-line `description` in frontmatter (used by the auto-generated Topic Index and by recall) plus its body.
+ */
+export function composeTopicContent({ existing = "", content = "", mode = "write", description = "" }) {
+  const prev = parseTopicFile(existing);
+  const next = parseTopicFile(String(content || "").trim());
+  const desc = cleanDescription(description) || cleanDescription(next.meta.description) || cleanDescription(prev.meta.description);
+  const appending = mode === "append" && prev.body.trim();
+  const meta = { ...(appending ? prev.meta : { ...prev.meta, ...next.meta }) };
+  if (desc) meta.description = desc;
+  else delete meta.description;
+  const body = appending ? `${prev.body.trimEnd()}\n\n${next.body.trim()}` : next.body;
+  return formatTopicFile(meta, redactSecrets(body));
+}
+
+function splitTopicIndex(memoryMd) {
+  const lines = String(memoryMd || "").split("\n");
+  const start = lines.findIndex((l) => /^##\s+Topic Index\s*$/i.test(l));
+  if (start < 0) return { before: lines.join("\n"), indexLines: [], after: "" };
+  // The generated section is only the heading plus its `- [file](topics/file)` entries; anything else that
+  // follows (even without a heading) is user content and must survive regeneration.
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (lines[i].trim() && !/^\s*[-*]\s*\[[^\]]*\]\([^)]*\)/.test(lines[i])) {
+      end = i;
+      break;
+    }
+  }
+  return {
+    before: lines.slice(0, start).join("\n"),
+    indexLines: lines.slice(start + 1, end),
+    after: lines.slice(end).join("\n"),
+  };
+}
+
+/**
+ * Regenerate the `## Topic Index` section of MEMORY.md from the topic files on disk, so the index can never
+ * drift from (or silently lose) what is stored. Descriptions come from each topic's frontmatter, falling back
+ * to the description on its previous index line (legacy hand-written indexes) and then its first heading.
+ * Pass `previousMemoryMd` when MEMORY.md was just replaced wholesale, so descriptions that only lived on the old
+ * index lines are not lost with it. Caller must hold the project lock. Returns true when MEMORY.md changed.
+ */
+export async function rebuildTopicIndex(paths, project, { previousMemoryMd = "" } = {}) {
+  const proj = getProjectPaths(paths, project.key);
+  let files = [];
+  if (existsSync(proj.topicsDir)) {
+    try {
+      files = readdirSync(assertWithinDataDir(paths.dataDir, proj.topicsDir))
+        .filter((f) => f.endsWith(".md"))
+        .sort();
+    } catch {
+      files = [];
+    }
+  }
+  const prev = existsSync(proj.memoryFile) ? await readFile(proj.memoryFile, "utf8").catch(() => "") : "";
+  const { before, indexLines, after } = splitTopicIndex(prev);
+  if (files.length === 0 && indexLines.length === 0) return false;
+
+  const legacy = new Map();
+  for (const line of [...splitTopicIndex(previousMemoryMd).indexLines, ...indexLines]) {
+    const m = line.match(/^\s*[-*]\s*\[[^\]]*\]\(([^)\s]+)\)\s*(?:[:：—–-]\s*)?(.*)$/);
+    if (m && m[2].trim()) legacy.set(basename(m[1]), m[2].trim());
+  }
+
+  const entries = [];
+  for (const file of files) {
+    let text = "";
+    try {
+      text = await readFile(assertWithinDataDir(paths.dataDir, join(proj.topicsDir, file)), "utf8");
+    } catch {
+      continue;
+    }
+    const { meta, body } = parseTopicFile(text);
+    const heading = body.match(/^#{1,3}\s+(.+?)\s*$/m)?.[1] || "";
+    const desc = cleanDescription(meta.description) || legacy.get(file) || cleanDescription(heading);
+    entries.push(`- [${file}](topics/${file})${desc ? ` — ${escapeMemoryTag(desc)}` : ""}`);
+  }
+
+  const head = before.trim() || (entries.length > 0 ? `# ${project.name} Project Memory` : "");
+  const section = entries.length > 0 ? `${TOPIC_INDEX_HEADING}\n\n${entries.join("\n")}` : "";
+  const next = `${[head, section, after.trim()].filter(Boolean).join("\n\n")}\n`;
+  if (next === prev || (!next.trim() && !prev.trim())) return false;
+  await atomicWriteText(proj.memoryFile, next, { dataDir: paths.dataDir });
+  return true;
+}
+
+/** Append new facts to MEMORY.md's body (above the Topic Index) without touching existing content. */
+export function appendToMemoryBody(memoryMd, addition, projectName = "", { heading = true } = {}) {
+  const add = String(addition || "").trim();
+  if (!add) return String(memoryMd || "");
+  const { before, indexLines, after } = splitTopicIndex(memoryMd);
+  const hasIndex = /^##\s+Topic Index\s*$/im.test(String(memoryMd || ""));
+  let body = before.trimEnd() || `# ${projectName || "Project"} Project Memory`;
+  // New facts land under a dedicated heading instead of silently joining whatever section happens to be last.
+  const startsWithHeading = /^#{1,3}\s/.test(add);
+  const lastHeading = [...body.matchAll(/^##\s+.*$/gm)].pop()?.[0]?.trim() || "";
+  if (heading && !startsWithHeading && lastHeading !== RECENT_ADDITIONS_HEADING) {
+    body = `${body}\n\n${RECENT_ADDITIONS_HEADING}`;
+  }
+  body = `${body}\n\n${add}`;
+  const index = hasIndex ? `${TOPIC_INDEX_HEADING}\n${indexLines.join("\n").trimEnd()}` : "";
+  return `${[body, index, after.trim()].filter(Boolean).join("\n\n")}\n`;
+}
+
 /**
  * Apply validated extraction / Auto Dream patch atomically under project + user locks
  * with secret redaction and all-or-nothing optimistic `expectedMtimes` conflict detection
@@ -668,6 +807,9 @@ export async function applyMemoryPatch(paths, project, patch, { expectedMtimes =
 
   const hasUserUpdate = typeof patch.user_md === "string" && Boolean(patch.user_md.trim());
   const hasMemoryUpdate = typeof patch.memory_md === "string" && Boolean(patch.memory_md.trim());
+  // Additive fields never replace existing content, so they need no optimistic mtime check.
+  const userAppend = typeof patch.user_append === "string" ? patch.user_append.trim() : "";
+  const memoryAppend = typeof patch.memory_append === "string" ? patch.memory_append.trim() : "";
   const topicOps = [];
   if (Array.isArray(patch.topics)) {
     for (const item of patch.topics) {
@@ -681,7 +823,13 @@ export async function applyMemoryPatch(paths, project, patch, { expectedMtimes =
       }
       const content = typeof item.content === "string" ? item.content.trim() : "";
       if (!content) continue;
-      topicOps.push({ safeFile, target, action: item.action === "append" ? "append" : "write", content });
+      topicOps.push({
+        safeFile,
+        target,
+        action: item.action === "append" ? "append" : "write",
+        content,
+        description: typeof item.description === "string" ? item.description : "",
+      });
     }
   }
 
@@ -711,7 +859,9 @@ export async function applyMemoryPatch(paths, project, patch, { expectedMtimes =
       applied.userUpdated = true;
     }
 
+    let previousMemoryMd = "";
     if (hasMemoryUpdate) {
+      previousMemoryMd = existsSync(proj.memoryFile) ? await readFile(proj.memoryFile, "utf8").catch(() => "") : "";
       const clean = `${redactSecrets(patch.memory_md.trim())}\n`;
       await atomicWriteText(proj.memoryFile, clean, { dataDir: paths.dataDir });
       applied.memoryUpdated = true;
@@ -723,15 +873,28 @@ export async function applyMemoryPatch(paths, project, patch, { expectedMtimes =
         applied.topicsDeleted.push(op.safeFile);
         continue;
       }
-      const clean = `${redactSecrets(op.content)}\n`;
-      if (op.action === "append" && existsSync(op.target)) {
-        const prev = await readFile(op.target, "utf8").catch(() => "");
-        const merged = prev.trim() ? `${prev.trimEnd()}\n\n${clean}` : clean;
-        await atomicWriteText(op.target, merged, { dataDir: paths.dataDir });
-      } else {
-        await atomicWriteText(op.target, clean, { dataDir: paths.dataDir });
-      }
+      const existing = existsSync(op.target) ? await readFile(op.target, "utf8").catch(() => "") : "";
+      const next = composeTopicContent({ existing, content: op.content, mode: op.action, description: op.description });
+      await atomicWriteText(op.target, next, { dataDir: paths.dataDir });
       applied.topicsWritten.push(op.safeFile);
+    }
+
+    if (userAppend) {
+      const prev = existsSync(paths.userFile) ? await readFile(paths.userFile, "utf8").catch(() => "") : "";
+      const base = prev.trim() ? prev.trimEnd() : "# User Memory";
+      await atomicWriteText(paths.userFile, `${base}\n\n${redactSecrets(userAppend)}\n`, { dataDir: paths.dataDir });
+      applied.userUpdated = true;
+    }
+
+    if (memoryAppend) {
+      const prev = existsSync(proj.memoryFile) ? await readFile(proj.memoryFile, "utf8").catch(() => "") : "";
+      const next = appendToMemoryBody(prev, redactSecrets(memoryAppend), project.name);
+      await atomicWriteText(proj.memoryFile, next, { dataDir: paths.dataDir });
+      applied.memoryUpdated = true;
+    }
+
+    if (topicOps.length > 0 || hasMemoryUpdate || memoryAppend) {
+      await rebuildTopicIndex(paths, project, { previousMemoryMd });
     }
   };
 
@@ -740,7 +903,7 @@ export async function applyMemoryPatch(paths, project, patch, { expectedMtimes =
     paths.locksDir,
     `project-${project.key}`,
     async () => {
-      if (hasUserUpdate) {
+      if (hasUserUpdate || userAppend) {
         const userLocked = await withLock(paths.locksDir, "user-global", runUnderLocks, { waitMs: 5000 });
         if (!userLocked.acquired) {
           applied.conflicts.push("user.md:lock_busy");

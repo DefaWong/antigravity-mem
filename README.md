@@ -27,11 +27,27 @@ Override with `ANTIGRAVITY_MEM_DATA_DIR`.
 ├── config.json                      # Optional overrides
 ├── user.md                          # Cross-project personal preferences & workflow habits
 ├── projects/<repo-slug>-<hash8>/
-│   ├── MEMORY.md                    # Concise index auto-injected at SessionStart (<= 200 lines / 20KB)
+│   ├── MEMORY.md                    # Short always-relevant facts + auto-generated "## Topic Index"; injected at SessionStart (<= 200 lines / 20KB)
 │   ├── .project.json                # Metadata & Auto Dream counters
-│   └── topics/*.md                  # Detailed notes loaded on demand (debugging.md, architecture.md, ...)
+│   └── topics/*.md                  # One focused subject per file, each with a one-line `description` in frontmatter
 └── .state/                          # Cursors, pending queues, locks, internal session guard, logs, pre-Dream snapshots
 ```
+
+### Memory model
+
+- **One subject per topic file.** A topic is a small self-describing Markdown file:
+
+  ```markdown
+  ---
+  description: pnpm 12 vs lockfile pnpm 9; use npx pnpm@9
+  ---
+
+  ## pnpm version mismatch
+  ...
+  ```
+
+- **The index maintains itself.** `MEMORY.md`'s `## Topic Index` is regenerated from the topic files' descriptions on every write or delete, so it can never drift from, or lose track of, what is stored. Existing hand-written index lines are reused as descriptions until a topic gets its own.
+- **Background extraction only adds.** It can create or append to topics and append bullets to `MEMORY.md` (under `## Recent Additions`) and `user.md`; whole-file rewrites and deletions are reserved for Auto Dream, which snapshots first.
 
 ## Quick Start
 

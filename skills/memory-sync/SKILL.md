@@ -22,7 +22,7 @@ Drain queued pending conversation turns (accumulated when `stopFallback: false` 
    - Standing cross-project user preferences (`scope="user"`)
    - **Avoid noise**: Do NOT promote one-off task instructions into standing preferences, and skip transient progress or facts already captured accurately.
 4. **Persist updates**:
-   - Save updates via `memory_write(..., cwd="<active workspace path>")` (preserve still-valid entries when using `mode="write"`, keep `MEMORY.md <= 180` lines, and index new topic files under `## Topic Index`).
+   - Save updates via `memory_write(..., cwd="<active workspace path>")`: put each subject in its own topic file with a one-line `description` (new subject → new topic; same subject → `mode="append"`), and `mode="append"` only short always-relevant facts to `MEMORY.md` (keep it `<= 180` lines). The `## Topic Index` is regenerated automatically; do not edit it.
    - Pass `clearPending=true` and `batchId="<id>"` on your final write for one processed batch.
 5. **Clear remaining inspected batches**:
    - For every remaining `batchId` from step 1 (or all of them if nothing merited retention), call `memory_delete(scope="pending", batchId="<id>", cwd="<active workspace path>")`.

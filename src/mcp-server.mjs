@@ -17,9 +17,11 @@ import { createLogger } from "./logger.mjs";
 import { isExcludedWorkspace, resolveProject } from "./project.mjs";
 import { redactSecrets } from "./redact.mjs";
 import {
+  appendToMemoryBody,
   assertWithinDataDir,
   atomicWriteText,
   clearPendingExtract,
+  composeTopicContent,
   createDreamSnapshot,
   getProjectPaths,
   isDreamDueSync,
@@ -27,6 +29,7 @@ import {
   markDreamCompleted,
   readMemorySnapshot,
   readPendingExtractSync,
+  rebuildTopicIndex,
   recordMcpWriteActivity,
   sanitizeTopicFilename,
   searchMemories,
@@ -112,14 +115,14 @@ export const TOOL_DEFINITIONS = [
   {
     name: "memory_write",
     description:
-      "Atomically write or append durable Markdown memory under ~/.antigravity-mem/ with automatic secret redaction. Use mode='write' to replace a file (preserve still-valid facts!) or mode='append' to add new bullets. Set clearPending=true (with batchId when available) after finishing a background extraction.",
+      "Atomically write or append durable Markdown memory under ~/.antigravity-mem/ with automatic secret redaction. Prefer scope='topic': one focused subject per topic file plus a one-line `description`; the `## Topic Index` in MEMORY.md is regenerated from those descriptions automatically, so never edit it by hand. Use mode='append' to add to an existing file, and mode='write' only for a new file or a deliberate full replacement (preserve still-valid facts!). Set clearPending=true (with batchId when available) after finishing a background extraction.",
     inputSchema: {
       type: "object",
       properties: {
         scope: {
           type: "string",
           enum: ["user", "project", "topic"],
-          description: "'user' writes user.md, 'project' writes MEMORY.md (keep under 180 lines), 'topic' writes topics/<topic>.",
+          description: "'topic' writes topics/<topic> (default home for new knowledge), 'project' writes MEMORY.md (only short always-relevant facts; keep under 180 lines), 'user' writes cross-project user.md.",
         },
         content: {
           type: "string",
@@ -127,7 +130,11 @@ export const TOOL_DEFINITIONS = [
         },
         topic: {
           type: "string",
-          description: "Topic filename when scope='topic' (lowercase kebab-case, e.g. 'debugging.md').",
+          description: "Topic filename when scope='topic' (lowercase kebab-case, one subject per file, e.g. 'pnpm-version-mismatch.md').",
+        },
+        description: {
+          type: "string",
+          description: "scope='topic' only: one line saying what this topic covers (shown in the Topic Index and used for automatic recall). Provide it when creating a topic or when its subject changes.",
         },
         mode: {
           type: "string",
@@ -358,13 +365,27 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       paths.locksDir,
       lockName,
       async () => {
-        if (mode === "append" && existsSync(target)) {
+        const previousMemoryMd =
+          scope === "project" && existsSync(target) ? await readFile(target, "utf8").catch(() => "") : "";
+        if (scope === "topic") {
+          const existing = existsSync(target) ? await readFile(target, "utf8").catch(() => "") : "";
+          const next = composeTopicContent({ existing, content: rawContent, mode, description: args?.description });
+          await atomicWriteText(target, next, { dataDir: paths.dataDir });
+        } else if (mode === "append" && existsSync(target)) {
           const prev = await readFile(target, "utf8").catch(() => "");
-          const merged = prev.trim() ? `${prev.trimEnd()}\n\n${clean}` : clean;
+          // MEMORY.md appends go above the generated Topic Index, never after it.
+          const merged =
+            scope === "project"
+              ? appendToMemoryBody(prev, clean, project.name, { heading: false })
+              : prev.trim()
+                ? `${prev.trimEnd()}\n\n${clean}`
+                : clean;
           await atomicWriteText(target, merged, { dataDir: paths.dataDir });
         } else {
           await atomicWriteText(target, clean, { dataDir: paths.dataDir });
         }
+        // Keep MEMORY.md's Topic Index in sync with the topic files (also restores it after a full rewrite).
+        if (scope !== "user") await rebuildTopicIndex(paths, project, { previousMemoryMd });
       },
       { waitMs: 5000 },
     );
@@ -433,6 +454,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
 
         if (scope === "topic" && !matchText) {
           await rm(target, { force: true });
+          await rebuildTopicIndex(paths, project);
           await logger.info("mcp_topic_deleted", {
             projectKey: project.key,
             topic: sanitizeTopicFilename(args?.topic),
@@ -457,6 +479,8 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
         }
         if (removed > 0) {
           await atomicWriteText(target, `${kept.join("\n").trimEnd()}\n`, { dataDir: paths.dataDir });
+          // Forgetting text must not leave the generated Topic Index missing entries for topics that still exist.
+          if (scope === "project") await rebuildTopicIndex(paths, project, { previousMemoryMd: prev });
         }
         await logger.info("mcp_lines_deleted", { scope, projectKey: project.key, removed });
         return { ok: true, scope, path: target, removed };

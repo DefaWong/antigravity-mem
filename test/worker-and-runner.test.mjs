@@ -52,9 +52,9 @@ test("processStopJob batches regular turns, preserves explicit remember across f
         output: JSON.stringify({
           noop: false,
           reason: "captured preference",
-          user_md: "# User Memory\n- Always use pnpm instead of npm.\n",
-          memory_md: "# Project Memory\n- Main command: `pnpm test` (token sk-proj-1234567890abcdefghijklmnop)\n",
-          topics: [{ file: "tooling.md", action: "write", content: "# Tooling\n- pnpm 9+" }],
+          user_append: "- Always use pnpm instead of npm.",
+          memory_append: "- Main command: `pnpm test` (token sk-proj-1234567890abcdefghijklmnop)",
+          topics: [{ file: "tooling.md", action: "write", description: "pnpm tooling notes", content: "# Tooling\n- pnpm 9+" }],
         }),
       };
     };
@@ -102,7 +102,10 @@ test("processStopJob batches regular turns, preserves explicit remember across f
     const memText = readFileSync(projPaths.memoryFile, "utf8");
     assert.match(memText, /pnpm test/);
     assert.doesNotMatch(memText, /sk-proj-/);
-    assert.match(readFileSync(join(projPaths.topicsDir, "tooling.md"), "utf8"), /pnpm 9\+/);
+    const toolingText = readFileSync(join(projPaths.topicsDir, "tooling.md"), "utf8");
+    assert.match(toolingText, /^---\ndescription: pnpm tooling notes\n---\n\n# Tooling\n- pnpm 9\+/);
+    // Topic Index is generated from the topic's description, below the appended facts.
+    assert.match(memText, /## Recent Additions\n\n- Main command[^\n]*\n\n## Topic Index\n\n- \[tooling\.md\]\(topics\/tooling\.md\) — pnpm tooling notes\n$/);
 
     // Phase 2 Auto Dream creates backup snapshot and deletes obsolete topics
     const dreamRes = await runAutoDreamForProject(project, {
@@ -123,6 +126,7 @@ test("processStopJob batches regular turns, preserves explicit remember across f
     });
     assert.equal(dreamRes.status, "completed");
     assert.equal(existsSync(join(projPaths.topicsDir, "tooling.md")), false);
+    assert.doesNotMatch(readFileSync(projPaths.memoryFile, "utf8"), /Topic Index/, "index removed with its last topic");
     assert.equal(existsSync(join(dreamRes.snapshotDir, "MEMORY.md")), true);
     assert.equal(existsSync(join(dreamRes.snapshotDir, "topics", "tooling.md")), true);
   } finally {
@@ -142,6 +146,7 @@ test("processStopJob & runAutoDreamForProject detect intervening MCP writes and 
     const projPaths = getProjectPaths(paths, project.key);
 
     await executeTool("memory_write", { scope: "project", content: "# Memory\n- Fact A", cwd: repoDir }, { env });
+    await executeTool("memory_write", { scope: "topic", topic: "notes.md", content: "## Notes\n- v1", cwd: repoDir }, { env });
 
     const transcript = join(root, "transcript_full.jsonl");
     writeFileSync(
@@ -161,15 +166,15 @@ test("processStopJob & runAutoDreamForProject detect intervening MCP writes and 
           await new Promise((r) => setTimeout(r, 20));
           await executeTool(
             "memory_write",
-            { scope: "project", mode: "append", content: "- Newer MCP Fact C", cwd: repoDir },
+            { scope: "topic", topic: "notes.md", mode: "append", content: "- Newer MCP note v2", cwd: repoDir },
             { env },
           );
           return {
             backend: "mock",
             output: JSON.stringify({
               noop: false,
-              reason: "stale write",
-              memory_md: "# Memory\n- Fact A\n- Fact B (stale overwrite)",
+              reason: "stale topic rewrite",
+              topics: [{ file: "notes.md", action: "write", content: "## Notes\n- v1 (stale overwrite)" }],
             }),
           };
         },
@@ -177,14 +182,57 @@ test("processStopJob & runAutoDreamForProject detect intervening MCP writes and 
     );
 
     assert.equal(conflictRes.status, "conflict");
-    assert.ok(conflictRes.conflicts.includes("MEMORY.md"));
-    const memAfter = readFileSync(projPaths.memoryFile, "utf8");
-    assert.match(memAfter, /Newer MCP Fact C/, "intervening MCP edit must be preserved");
-    assert.doesNotMatch(memAfter, /stale overwrite/);
+    assert.ok(conflictRes.conflicts.includes("topics/notes.md"));
+    const notesAfter = readFileSync(join(projPaths.topicsDir, "notes.md"), "utf8");
+    assert.match(notesAfter, /Newer MCP note v2/, "intervening MCP edit must be preserved");
+    assert.doesNotMatch(notesAfter, /stale overwrite/);
 
     // Pending turns must still be preserved in cursor for retry
     const cursorAfter = readJsonSync(cursorPathFor(paths, "c-conflict"), {});
     assert.equal(cursorAfter.pendingTurns.length, 2);
+
+    // Extraction is additive: an append lands alongside an intervening MCP edit (no conflict, nothing lost),
+    // and a whole-file rewrite returned by the model is ignored instead of replacing MEMORY.md.
+    const additiveRes = await processStopJob(
+      { conversationId: "c-conflict", transcriptPath: transcript, cwd: repoDir },
+      {
+        config,
+        paths,
+        env,
+        runModel: async () => {
+          await executeTool(
+            "memory_write",
+            { scope: "project", mode: "append", content: "- Newer MCP Fact C", cwd: repoDir },
+            { env },
+          );
+          return {
+            backend: "mock",
+            output: JSON.stringify({
+              noop: false,
+              reason: "added fact B",
+              memory_md: "# Memory\n- REWRITTEN",
+              memory_append: "- Fact B",
+              topics: [{ file: "notes.md", action: "delete" }],
+            }),
+          };
+        },
+      },
+    );
+    assert.equal(additiveRes.status, "completed");
+    const memAfter = readFileSync(projPaths.memoryFile, "utf8");
+    assert.match(memAfter, /Fact A/);
+    assert.match(memAfter, /Newer MCP Fact C/);
+    assert.match(memAfter, /- Fact B/);
+    assert.doesNotMatch(memAfter, /REWRITTEN/);
+    assert.equal(existsSync(join(projPaths.topicsDir, "notes.md")), true, "extraction cannot delete topics");
+
+    const rewriteOnly = await processStopJob(
+      { conversationId: "c-rewrite", transcriptPath: transcript, cwd: repoDir },
+      { config, paths, env, runModel: async () => ({ backend: "mock", output: JSON.stringify({ noop: false, reason: "tidy", memory_md: "# Memory\n- ONLY THIS" }) }) },
+    );
+    assert.equal(rewriteOnly.status, "completed");
+    assert.equal(rewriteOnly.noop, true);
+    assert.doesNotMatch(readFileSync(projPaths.memoryFile, "utf8"), /ONLY THIS/);
 
     // Auto Dream also aborts without clobbering or resetting sessionsSinceDream on conflict
     const dreamConflict = await runAutoDreamForProject(project, {

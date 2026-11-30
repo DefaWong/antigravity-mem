@@ -18,12 +18,12 @@ Always pass the active workspace path as `cwd`:
 - `memory_status(cwd)` — complete one-call status & diagnostics (health, settings, file paths, line counts, topics, pending turns, Auto Dream readiness, and recent hook/MCP logs).
 - `memory_read(scope="user" | "project" | "topic" | "pending", topic?, batchId?, cwd)` — read stored Markdown or queued pending turns.
 - `memory_search(query, cwd, includeAllProjects?, limit?)` — fast local keyword search across memories.
-- `memory_write(scope="user" | "project" | "topic", content, topic?, mode="write" | "append", cwd, clearPending?, batchId?)` — atomic secret-redacted write.
+- `memory_write(scope="user" | "project" | "topic", content, topic?, description?, mode="write" | "append", cwd, clearPending?, batchId?)` — atomic secret-redacted write. For `scope="topic"`, pass a one-line `description`; the `## Topic Index` in `MEMORY.md` is regenerated from topic descriptions automatically.
 - `memory_delete(scope="user" | "project" | "topic" | "pending", topic?, matchText?, batchId?, cwd)` — delete a topic file, clear pending turns, or remove matching lines.
 - `memory_dream_snapshot(cwd, complete?)` — create a rollback backup before Auto Dream (`complete=false`) and mark completion after (`complete=true`).
 
 ## Common Actions
 
 - **Inspect / Recall**: Read `user`, `project`, or a specific `topic` via `memory_read`, or locate facts via `memory_search`.
-- **Remember**: Save cross-project preferences to `scope="user"`, concise project facts/indexes (`<= 180` lines) to `scope="project"`, and detailed notes (e.g. `infra.md`, `debugging.md`, `architecture.md`) to `scope="topic"`. Preserve still-valid entries when using `mode="write"`, and never store secrets or credentials.
+- **Remember**: Save project knowledge to `scope="topic"` — one focused subject per file with a one-line `description` (new subject → new small topic; same subject → `mode="append"`). Keep only short always-relevant facts (`<= 180` lines) in `scope="project"` and cross-project preferences in `scope="user"`, preferring `mode="append"`. Preserve still-valid entries when using `mode="write"`, never edit `## Topic Index` by hand, and never store secrets or credentials.
 - **Forget**: Remove specific entries using `memory_delete(..., matchText=...)` or delete an entire obsolete topic file using `memory_delete(scope="topic", topic=..., cwd=...)`.

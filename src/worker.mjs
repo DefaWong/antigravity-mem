@@ -23,8 +23,11 @@ import {
 } from "./store.mjs";
 import { extractIncrementalTurns, readOpeningUserPromptSync, resolveFullTranscriptPath } from "./transcript.mjs";
 
+// Explicit "persist this" cues only. A bare "always use" / "never use" inside ordinary technical discussion
+// ("never use var here") is not a remember request; it must open a sentence as an instruction, or come with a
+// standing-scope phrase such as "from now on".
 const REMEMBER_INTENT_RE =
-  /记住|记一下|记下来|以后都|以后不要|别忘了|我的偏好|记住这个|remember\s+this|don'?t\s+forget|save\s+(?:this\s+)?to\s+memory|keep\s+in\s+mind|always\s+use|never\s+use/i;
+  /记住|记一下|记下来|以后都|以后不要|别忘了|我的偏好|remember\s+(?:this|that)|don'?t\s+forget|save\s+(?:this\s+)?to\s+memory|keep\s+in\s+mind|from\s+now\s+on|going\s+forward|(?:^|[.!?。！？\n]\s*)(?:please\s+)?(?:always|never)\s+use\b/i;
 
 export function safeId(value) {
   return String(value || "unknown").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);

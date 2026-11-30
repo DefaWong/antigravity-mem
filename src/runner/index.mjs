@@ -36,7 +36,7 @@ export async function runExtractionModel({
   const backend = selectBackend(config, env);
   if (!backend) {
     throw new Error(
-      "No extraction backend available (checked conversation-api, agy-cli, openai-compat). Run `cli.mjs doctor`.",
+      "No extraction backend available (checked agy-cli, conversation-api, openai-compat). Run `cli.mjs doctor`.",
     );
   }
 

@@ -1,0 +1,21 @@
+{
+  "name": "antigravity-mem",
+  "version": "0.2.0",
+  "description": "Lightweight, file-native auto-memory and Auto Dream plugin for Google Antigravity.",
+  "type": "module",
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "bin": {
+    "antigravity-mem": "./src/cli.mjs"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.mjs",
+    "install-plugin": "node ./src/cli.mjs install",
+    "uninstall-plugin": "node ./src/cli.mjs uninstall",
+    "status": "node ./src/cli.mjs status",
+    "doctor": "node ./src/cli.mjs doctor",
+    "dream": "node ./src/cli.mjs dream"
+  },
+  "license": "MIT"
+}

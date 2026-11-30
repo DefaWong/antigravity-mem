@@ -1,0 +1,451 @@
+#!/usr/bin/env node
+import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { mkdir, readFile, rm } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
+
+import { loadConfig } from "./config.mjs";
+import { isInternalInvocation } from "./internal-guard.mjs";
+import { withLock } from "./lock.mjs";
+import { createLogger } from "./logger.mjs";
+import { isExcludedWorkspace, resolveProject } from "./project.mjs";
+import { buildDreamPrompt, buildExtractPromptWithMeta, parseJsonResponse } from "./prompts.mjs";
+import { redactSecrets } from "./redact.mjs";
+import { runExtractionModel } from "./runner/index.mjs";
+import {
+  applyMemoryPatch,
+  atomicWriteJson,
+  createDreamSnapshot,
+  markDreamCompleted,
+  readJsonSync,
+  readMemorySnapshot,
+  recordSessionActivity,
+} from "./store.mjs";
+import { extractIncrementalTurns, readOpeningUserPromptSync, resolveFullTranscriptPath } from "./transcript.mjs";
+
+const REMEMBER_INTENT_RE =
+  /记住|记一下|记下来|以后都|以后不要|别忘了|我的偏好|记住这个|remember\s+this|don'?t\s+forget|save\s+(?:this\s+)?to\s+memory|keep\s+in\s+mind|always\s+use|never\s+use/i;
+
+export function safeId(value) {
+  return String(value || "unknown").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
+}
+
+export function cursorPathFor(paths, conversationId) {
+  return join(paths.cursorsDir, `${safeId(conversationId)}.json`);
+}
+
+export function hasExplicitRememberIntent(turns) {
+  return (turns || []).some((t) => t.role === "user" && REMEMBER_INTENT_RE.test(String(t.content || "")));
+}
+
+export function shouldTriggerExtraction({
+  newTurns,
+  pendingTurns,
+  config,
+  stepDelta = 0,
+  force = false,
+  now = Date.now(),
+}) {
+  if (pendingTurns.length === 0) return { run: false, reason: "no_pending_turns" };
+  if (force) return { run: true, reason: "forced" };
+  // Check both newTurns and already-queued pendingTurns so explicit remember intent survives retries/sweeps.
+  if (hasExplicitRememberIntent(newTurns) || hasExplicitRememberIntent(pendingTurns)) {
+    return { run: true, reason: "explicit_remember_intent" };
+  }
+
+  const userTurns = pendingTurns.filter((t) => t.role === "user").length;
+  if (userTurns === 0) {
+    return { run: false, reason: "no_user_turns" };
+  }
+  const totalChars = pendingTurns.reduce((sum, t) => sum + String(t.content || "").length, 0);
+  const oldestAt = pendingTurns.reduce((min, t) => Math.min(min, Number(t.capturedAt || now)), now);
+  const idleMs = Math.max(1, Number(config.idleFlushMinutes || 30)) * 60_000;
+  const deepWorkSteps = Math.max(1, Number(config.deepWorkSteps || 6));
+
+  if (totalChars < Number(config.minChars || 120)) {
+    return { run: false, reason: "below_min_chars" };
+  }
+  if (Number(stepDelta || 0) >= deepWorkSteps && pendingTurns.length > 0) {
+    return { run: true, reason: "deep_work_turn" };
+  }
+  if (userTurns >= Number(config.batchTurns || 4)) {
+    return { run: true, reason: "batch_turns_reached" };
+  }
+  if (now - oldestAt >= idleMs) {
+    return { run: true, reason: "idle_flush" };
+  }
+  return { run: false, reason: "accumulating" };
+}
+
+/**
+ * Collect unextracted pending turns from older idle conversations of the same project,
+ * preventing 1-2 turn sessions from being stranded when the user opens a new chat.
+ */
+export async function sweepStaleProjectCursors(paths, projectKey, currentConversationId, config, now = Date.now()) {
+  if (!existsSync(paths.cursorsDir)) return [];
+  const staleMs = Math.max(1, Number(config.staleCursorMinutes || 15)) * 60_000;
+  const swept = [];
+  const currentSafe = safeId(currentConversationId);
+
+  let files = [];
+  try {
+    files = readdirSync(paths.cursorsDir).filter((f) => f.endsWith(".json")).sort();
+  } catch {
+    return [];
+  }
+
+  for (const file of files) {
+    if (file === `${currentSafe}.json`) continue;
+    const filePath = join(paths.cursorsDir, file);
+    const cur = readJsonSync(filePath, null);
+    if (!cur || cur.projectKey !== projectKey) continue;
+    if (!Array.isArray(cur.pendingTurns) || cur.pendingTurns.length === 0) continue;
+    const updatedAt = Number(cur.updatedAt || cur.lastStopAt || 0);
+    if (updatedAt > 0 && now - updatedAt < staleMs) continue;
+
+    for (const t of cur.pendingTurns) {
+      swept.push({ ...t, content: redactSecrets(String(t.content || "")) });
+    }
+    await atomicWriteJson(
+      filePath,
+      { ...cur, pendingStepDelta: 0, pendingTurns: [], updatedAt: now },
+      { dataDir: paths.dataDir },
+    );
+  }
+
+  return swept;
+}
+
+export function shouldTriggerDream({ snapshot, config, force = false, now = Date.now() }) {
+  if (force) return { run: true, reason: "forced" };
+  if (!config.dreamEnabled) return { run: false, reason: "disabled" };
+
+  const meta = snapshot.meta || {};
+  const sessionsSinceDream = Number(meta.sessionsSinceDream || 0);
+  const lastDreamAt = Number(meta.lastDreamAt || 0);
+  const minHoursMs = Math.max(0, Number(config.dreamMinHours ?? 24)) * 3600_000;
+  const minSessions = Math.max(1, Number(config.dreamMinSessions ?? 5));
+
+  if (sessionsSinceDream < minSessions) {
+    return { run: false, reason: "insufficient_sessions" };
+  }
+  if (lastDreamAt > 0 && now - lastDreamAt < minHoursMs) {
+    return { run: false, reason: "cooldown_active" };
+  }
+
+  const memoryLines = snapshot.memoryMd ? snapshot.memoryMd.split("\n").length : 0;
+  const topicCount = Object.keys(snapshot.topics || {}).length;
+  const minLines = Number(config.dreamMinLinesOrTopics?.lines ?? 80);
+  const minTopics = Number(config.dreamMinLinesOrTopics?.topics ?? 2);
+  if (memoryLines < minLines && topicCount < minTopics) {
+    return { run: false, reason: "memory_still_compact" };
+  }
+
+  return { run: true, reason: "threshold_met" };
+}
+
+export async function runAutoDreamForProject(
+  project,
+  { config, paths, env = process.env, sourceTranscriptPath = "", force = false, runModel = runExtractionModel } = {},
+) {
+  const logger = createLogger(paths.logFile, "worker:dream", { debug: config.debug });
+
+  if (isExcludedWorkspace(project, config.excludePaths)) {
+    return { status: "skipped", reason: "excluded_workspace" };
+  }
+
+  const locked = await withLock(paths.locksDir, `worker-${project.key}`, async () => {
+    const snapshot = await readMemorySnapshot(paths, project);
+    const gate = shouldTriggerDream({ snapshot, config, force });
+    if (!gate.run) {
+      await logger.debug("dream_skipped", { projectKey: project.key, reason: gate.reason });
+      return { status: "skipped", reason: gate.reason };
+    }
+
+    if (!snapshot.memoryMd.trim() && !snapshot.userMd.trim() && Object.keys(snapshot.topics).length === 0) {
+      return { status: "skipped", reason: "empty_memory" };
+    }
+
+    const snapshotDir = await createDreamSnapshot(paths, project);
+    const prompt = buildDreamPrompt({ project, snapshot });
+    const { backend, output } = await runModel({
+      prompt,
+      model: config.dreamModel || config.extractModel || "flash",
+      config,
+      paths,
+      sourceTranscriptPath,
+      env,
+      logger,
+    });
+
+    const patch = parseJsonResponse(output);
+    let applied = null;
+    if (!patch.noop) {
+      applied = await applyMemoryPatch(paths, project, patch, { expectedMtimes: snapshot.fileMtimes });
+      if (applied.conflicts.length > 0) {
+        await logger.warn("dream_conflict_retry_later", {
+          projectKey: project.key,
+          conflicts: applied.conflicts,
+          snapshotDir,
+        });
+        return { status: "conflict", backend, conflicts: applied.conflicts, snapshotDir };
+      }
+    }
+
+    await markDreamCompleted(paths, project);
+
+    await logger.info("dream_completed", {
+      projectKey: project.key,
+      backend,
+      noop: patch.noop,
+      reason: patch.reason,
+      snapshotDir,
+      applied,
+    });
+    return { status: "completed", backend, noop: patch.noop, reason: patch.reason, snapshotDir, applied };
+  });
+
+  if (!locked.acquired) {
+    await logger.warn("dream_lock_busy", { projectKey: project.key });
+    return { status: "lock_busy" };
+  }
+  return locked.value;
+}
+
+export async function processStopJob(
+  payload,
+  { config, paths, env = process.env, force = false, runModel = runExtractionModel } = {},
+) {
+  const logger = createLogger(paths.logFile, "worker:extract", { debug: config.debug });
+  const transcriptPath = resolveFullTranscriptPath(payload?.transcriptPath || "");
+  const conversationId = String(payload?.conversationId || "").trim();
+
+  if (!conversationId || !transcriptPath || !existsSync(transcriptPath)) {
+    await logger.debug("extract_skipped_missing_input", { hasConv: Boolean(conversationId), hasPath: Boolean(transcriptPath) });
+    return { status: "skipped", reason: "missing_input" };
+  }
+
+  const openingPrompt = readOpeningUserPromptSync(transcriptPath);
+  if (isInternalInvocation(payload, paths, openingPrompt)) {
+    await logger.debug("extract_skipped_internal", { conversationId });
+    return { status: "skipped", reason: "internal_session" };
+  }
+
+  const project = resolveProject(payload.cwd, payload.workspacePaths);
+  if (isExcludedWorkspace(project, config.excludePaths)) {
+    return { status: "skipped", reason: "excluded_workspace" };
+  }
+
+  const locked = await withLock(paths.locksDir, `worker-${project.key}`, async () => {
+    const cursorFile = cursorPathFor(paths, conversationId);
+    const cursor = readJsonSync(cursorFile, {
+      conversationId,
+      projectKey: project.key,
+      lastStep: -1,
+      lastCheckpoint: null,
+      pendingStepDelta: 0,
+      pendingTurns: [],
+    });
+
+    const jsonl = await readFile(transcriptPath, "utf8").catch(() => "");
+    const prevLastStep = Number(cursor.lastStep ?? -1);
+    const { turns: newTurns, lastStep } = extractIncrementalTurns(jsonl, prevLastStep);
+    const stepDelta = Math.max(0, lastStep - prevLastStep);
+    const effectiveStepDelta = Math.max(Number(cursor.pendingStepDelta || 0), stepDelta);
+
+    const now = Date.now();
+    // Redact turns immediately before writing them to the cursor file on disk.
+    const stampedNew = newTurns.map((t) => ({
+      ...t,
+      content: redactSecrets(String(t.content || "")),
+      capturedAt: now,
+    }));
+    const pendingTurns = [...(Array.isArray(cursor.pendingTurns) ? cursor.pendingTurns : []), ...stampedNew];
+
+    const updatedCursor = {
+      ...cursor,
+      conversationId,
+      projectKey: project.key,
+      lastStep,
+      pendingStepDelta: effectiveStepDelta,
+      pendingTurns,
+      updatedAt: now,
+    };
+
+    const gate = shouldTriggerExtraction({
+      newTurns: stampedNew,
+      pendingTurns,
+      config,
+      stepDelta: effectiveStepDelta,
+      force,
+      now,
+    });
+    if (!gate.run) {
+      await atomicWriteJson(cursorFile, updatedCursor, { dataDir: paths.dataDir });
+      await logger.debug("extract_deferred", {
+        projectKey: project.key,
+        conversationId,
+        newTurns: stampedNew.length,
+        pendingCount: pendingTurns.length,
+        reason: gate.reason,
+      });
+      return { status: "deferred", reason: gate.reason, pendingCount: pendingTurns.length };
+    }
+
+    const snapshot = await readMemorySnapshot(paths, project);
+    const { prompt, includedCount } = buildExtractPromptWithMeta({
+      project,
+      snapshot,
+      turns: pendingTurns,
+    });
+
+    let result;
+    try {
+      result = await runModel({
+        prompt,
+        model: config.extractModel || "flash",
+        config,
+        paths,
+        sourceTranscriptPath: transcriptPath,
+        env,
+        logger,
+      });
+    } catch (err) {
+      // Preserve redacted pendingTurns and cursor progress so a later Stop retries cleanly.
+      await atomicWriteJson(cursorFile, updatedCursor, { dataDir: paths.dataDir });
+      await logger.error("extract_runner_failed", err, {
+        projectKey: project.key,
+        conversationId,
+        pendingCount: pendingTurns.length,
+      });
+      return { status: "failed", error: err?.message || String(err) };
+    }
+
+    let patch;
+    try {
+      patch = parseJsonResponse(result.output);
+    } catch (err) {
+      await atomicWriteJson(cursorFile, updatedCursor, { dataDir: paths.dataDir });
+      await logger.error("extract_parse_failed", err, { projectKey: project.key, conversationId });
+      return { status: "parse_failed", error: err?.message || String(err) };
+    }
+
+    let applied = null;
+    if (!patch.noop) {
+      applied = await applyMemoryPatch(paths, project, patch, { expectedMtimes: snapshot.fileMtimes });
+      if (applied.conflicts.length > 0) {
+        // An intervening edit modified a target memory file while the model ran; keep pendingTurns for retry.
+        await atomicWriteJson(cursorFile, updatedCursor, { dataDir: paths.dataDir });
+        await logger.warn("extract_conflict_retry_later", {
+          projectKey: project.key,
+          conversationId,
+          conflicts: applied.conflicts,
+        });
+        return {
+          status: "conflict",
+          backend: result.backend,
+          conflicts: applied.conflicts,
+          pendingCount: pendingTurns.length,
+        };
+      }
+    }
+
+    // Clear only the turns that were actually included in the extraction prompt; retain any truncated tail.
+    const remainingTurns = pendingTurns.slice(includedCount);
+    await atomicWriteJson(
+      cursorFile,
+      {
+        ...updatedCursor,
+        pendingTurns: remainingTurns,
+        pendingStepDelta: remainingTurns.length > 0 ? effectiveStepDelta : 0,
+        lastExtractedAt: now,
+      },
+      { dataDir: paths.dataDir },
+    );
+
+    await recordSessionActivity(paths, project, conversationId);
+
+    await logger.info("extract_completed", {
+      projectKey: project.key,
+      conversationId,
+      backend: result.backend,
+      trigger: gate.reason,
+      turnsProcessed: includedCount,
+      turnsRemaining: remainingTurns.length,
+      noop: patch.noop,
+      reason: patch.reason,
+      applied,
+    });
+
+    return {
+      status: "completed",
+      backend: result.backend,
+      trigger: gate.reason,
+      noop: patch.noop,
+      reason: patch.reason,
+      turnsProcessed: includedCount,
+      turnsRemaining: remainingTurns.length,
+      applied,
+      shouldCheckDream: true,
+    };
+  });
+
+  if (!locked.acquired) {
+    await logger.warn("extract_lock_busy", { projectKey: project.key, conversationId });
+    return { status: "lock_busy" };
+  }
+
+  // Chain into Auto Dream check outside the extract lock (Dream acquires its own worker lock).
+  if (locked.value?.shouldCheckDream) {
+    await runAutoDreamForProject(project, {
+      config,
+      paths,
+      env,
+      sourceTranscriptPath: transcriptPath,
+      force: false,
+      runModel,
+    }).catch((err) => logger.error("dream_chain_failed", err, { projectKey: project.key }));
+  }
+
+  return locked.value;
+}
+
+async function main() {
+  const { config, paths } = loadConfig();
+  const logger = createLogger(paths.logFile, "worker", { debug: config.debug });
+
+  const args = process.argv.slice(2);
+  const payloadIdx = args.indexOf("--payload-file");
+  const payloadFile = payloadIdx >= 0 ? args[payloadIdx + 1] : "";
+  const force = args.includes("--force");
+
+  if (!payloadFile || !existsSync(payloadFile)) {
+    process.exit(0);
+  }
+
+  let payload = {};
+  try {
+    payload = JSON.parse(await readFile(payloadFile, "utf8"));
+  } catch (err) {
+    await logger.error("worker_payload_read_failed", err);
+    return;
+  } finally {
+    await rm(payloadFile, { force: true }).catch(() => {});
+  }
+
+  await mkdir(paths.cursorsDir, { recursive: true, mode: 0o700 });
+  await processStopJob(payload, { config, paths, force });
+}
+
+function isEntrypoint(metaUrl) {
+  if (!process.argv[1]) return false;
+  try {
+    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(metaUrl));
+  } catch {
+    return resolve(process.argv[1]) === fileURLToPath(metaUrl);
+  }
+}
+
+if (isEntrypoint(import.meta.url)) {
+  main().catch(() => process.exit(0));
+}

@@ -1,0 +1,25 @@
+{
+  "antigravity-mem": {
+    "SessionStart": [
+      {
+        "type": "command",
+        "command": "sh ./scripts/run-node.sh ./src/hook.mjs session-start",
+        "timeout": 10
+      }
+    ],
+    "PreInvocation": [
+      {
+        "type": "command",
+        "command": "sh ./scripts/run-node.sh ./src/hook.mjs pre-invocation",
+        "timeout": 10
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "sh ./scripts/run-node.sh ./src/hook.mjs stop",
+        "timeout": 10
+      }
+    ]
+  }
+}

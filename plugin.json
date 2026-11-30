@@ -1,0 +1,12 @@
+{
+  "name": "antigravity-mem",
+  "displayName": "Memory",
+  "version": "0.2.0",
+  "logo": "assets/logo.svg",
+  "description": "Lightweight local-first Markdown auto-memory and Auto Dream consolidation for Antigravity, inspired by Claude Code and Codex.",
+  "suggestedPrompts": [
+    "Check my Antigravity Memory status and list stored project memories",
+    "Run Auto Dream consolidation on the current project's memory",
+    "Remember my project conventions and preferred workflows"
+  ]
+}

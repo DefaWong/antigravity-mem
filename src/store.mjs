@@ -394,6 +394,71 @@ export async function recordMcpWriteActivity(
   );
 }
 
+function describeAppliedFiles(applied) {
+  if (!applied) return [];
+  const files = [];
+  if (applied.userUpdated) files.push("user.md");
+  if (applied.memoryUpdated) files.push("MEMORY.md");
+  for (const f of applied.topicsWritten || []) files.push(`topics/${f}`);
+  for (const f of applied.topicsDeleted || []) files.push(`topics/${f} (deleted)`);
+  return files;
+}
+
+/**
+ * Queue a notice that a silent background run (extraction / Auto Dream) changed memory files, so the next
+ * user turn in this project can surface it. Best-effort: never throws.
+ */
+export async function recordBackgroundSaveNotice(paths, project, { kind, reason = "", applied = null, snapshotDir = "" }) {
+  const files = describeAppliedFiles(applied);
+  if (files.length === 0) return false;
+  try {
+    const file = assertWithinDataDir(paths.dataDir, join(paths.noticesDir, `${project.key}.json`));
+    const existing = readJsonSync(file, []);
+    const list = Array.isArray(existing) ? existing : [];
+    list.push({
+      at: Date.now(),
+      kind: kind === "dream" ? "dream" : "extract",
+      reason: redactSecrets(String(reason || "")).replace(/\s+/g, " ").trim().slice(0, 200),
+      files: files.slice(0, 12),
+      ...(snapshotDir ? { snapshotDir } : {}),
+    });
+    await atomicWriteJson(file, list.slice(-10), { dataDir: paths.dataDir });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/** Read and clear queued background-save notices for a project. */
+export async function consumeBackgroundSaveNotices(paths, projectKey) {
+  try {
+    const file = assertWithinDataDir(paths.dataDir, join(paths.noticesDir, `${projectKey}.json`));
+    if (!existsSync(file)) return [];
+    const list = readJsonSync(file, []);
+    await rm(file, { force: true });
+    return Array.isArray(list) ? list.filter((n) => n && Array.isArray(n.files) && n.files.length > 0) : [];
+  } catch {
+    return [];
+  }
+}
+
+export function buildBackgroundSaveNoticeBlock(project, notices) {
+  if (!Array.isArray(notices) || notices.length === 0) return "";
+  const lines = notices.map((n) => {
+    const label = n.kind === "dream" ? "Auto Dream consolidation" : "Background extraction";
+    const reason = n.reason ? ` — ${escapeMemoryTag(n.reason)}` : "";
+    const rollback = n.snapshotDir ? ` (rollback snapshot: \`${n.snapshotDir}\`)` : "";
+    return `- ${label} updated ${n.files.map((f) => `\`${f}\``).join(", ")}${reason}${rollback}`;
+  });
+  return [
+    `<antigravity-mem kind="notice" project="${project.key}">`,
+    "Since the previous turn, antigravity-mem silently updated this project's long-term memory:",
+    ...lines,
+    "At the end of your reply, tell the user in ONE short line which memory files were updated so they can review or correct them (e.g. via `/memory`). Do not take any other action because of this notice.",
+    "</antigravity-mem>",
+  ].join("\n");
+}
+
 /**
  * Persist a Desktop pending extraction batch into its own unique file so concurrent
  * or consecutive Stop hooks never overwrite an unacknowledged batch.

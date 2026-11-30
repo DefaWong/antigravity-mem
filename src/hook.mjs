@@ -8,11 +8,15 @@ import { loadConfig } from "./config.mjs";
 import { INTERNAL_SENTINEL, isInternalInvocation } from "./internal-guard.mjs";
 import { createLogger } from "./logger.mjs";
 import { isExcludedWorkspace, resolveProject } from "./project.mjs";
+import { buildRecallBlock, loadRecallCandidates, selectRelevantSections } from "./recall.mjs";
 import { redactSecrets } from "./redact.mjs";
 import { selectBackend } from "./runner/index.mjs";
 import {
   atomicWriteJson,
+  buildBackgroundSaveNoticeBlock,
   buildInjectionBlock,
+  consumeBackgroundSaveNotices,
+  getProjectPaths,
   isDreamDueSync,
   readJsonSync,
   recordSessionActivity,
@@ -22,8 +26,10 @@ import {
   extractIncrementalTurns,
   hasMemoryWriteToolCallSince,
   latestCheckpointStep,
+  latestUserInputStep,
   readOpeningUserPromptSync,
   readTranscriptSync,
+  readTranscriptTailSync,
 } from "./transcript.mjs";
 import { cursorPathFor, shouldTriggerExtraction, sweepStaleProjectCursors } from "./worker.mjs";
 
@@ -137,16 +143,10 @@ export async function handleHookEvent(
   }
 
   if (event === "pre-invocation") {
-    // Only re-inject if AGY compacted the session (a new CHECKPOINT step appeared).
-    if (Number(input?.invocationNum || 0) !== 0 || !input?.transcriptPath || !input?.conversationId) {
-      return {};
-    }
-    const jsonl = readTranscriptSync(input.transcriptPath);
-    const checkpoint = latestCheckpointStep(jsonl);
-    if (checkpoint === null) return {};
+    if (!input?.transcriptPath || !input?.conversationId) return {};
 
     const cursorFile = cursorPathFor(paths, input.conversationId);
-    const cursor = readJsonSync(cursorFile, {
+    let cursor = readJsonSync(cursorFile, {
       conversationId: input.conversationId,
       projectKey: project.key,
       lastStep: -1,
@@ -155,21 +155,86 @@ export async function handleHookEvent(
       pendingStepDelta: 0,
       pendingTurns: [],
     });
+    let cursorChanged = false;
+    const blocks = [];
 
-    if (cursor.lastCheckpoint === checkpoint) return {};
+    // 1. Re-inject the memory index once after AGY compacts the session (a new CHECKPOINT step appeared).
+    if (Number(input?.invocationNum || 0) === 0) {
+      const checkpoint = latestCheckpointStep(readTranscriptSync(input.transcriptPath));
+      if (checkpoint !== null && cursor.lastCheckpoint !== checkpoint) {
+        // Compaction drops previously injected recall blocks from context, so they become eligible again.
+        cursor = { ...cursor, lastCheckpoint: checkpoint, recalledIds: [] };
+        cursorChanged = true;
+        const block = buildInjectionBlock(paths, project, config.inject);
+        if (block) blocks.push(block);
+        await logger.info("compaction_reinject", {
+          projectKey: project.key,
+          checkpoint,
+          injected: Boolean(block),
+        });
+      }
+    }
 
-    await atomicWriteJson(
-      cursorFile,
-      { ...cursor, lastCheckpoint: checkpoint, updatedAt: Date.now() },
-      { dataDir: paths.dataDir },
-    );
-    const block = buildInjectionBlock(paths, project, config.inject);
-    await logger.info("compaction_reinject", {
-      projectKey: project.key,
-      checkpoint,
-      injected: Boolean(block),
-    });
-    return injectEnvelope(block);
+    // 2. Once per explicit user request: background-save notices + relevant topic recall. Checked on every
+    //    invocation and de-duplicated by USER_INPUT step index, so it fires on whichever model call first
+    //    sees the new request.
+    const recallCfg = config.recall || {};
+    const wantsRecall = recallCfg.enabled !== false;
+    const wantsNotices = config.notifyBackgroundSaves !== false;
+    if (wantsRecall || wantsNotices) {
+      const latestUser = latestUserInputStep(
+        readTranscriptTailSync(input.transcriptPath, Number(recallCfg.transcriptTailBytes) || undefined),
+      );
+      const lastRecallStep = Number.isInteger(cursor.lastRecallStep) ? cursor.lastRecallStep : -1;
+      if (latestUser && latestUser.stepIndex > lastRecallStep) {
+        cursor = { ...cursor, lastRecallStep: latestUser.stepIndex };
+        cursorChanged = true;
+
+        if (wantsNotices) {
+          const notices = await consumeBackgroundSaveNotices(paths, project.key);
+          const noticeBlock = buildBackgroundSaveNoticeBlock(project, notices);
+          if (noticeBlock) {
+            blocks.push(noticeBlock);
+            await logger.info("background_save_notice", {
+              projectKey: project.key,
+              conversationId: input.conversationId,
+              notices: notices.length,
+            });
+          }
+        }
+
+        if (wantsRecall) {
+          const startedAt = performance.now();
+          const already = new Set(Array.isArray(cursor.recalledIds) ? cursor.recalledIds : []);
+          const candidates = loadRecallCandidates(getProjectPaths(paths, project.key).topicsDir);
+          const result = selectRelevantSections(latestUser.content, candidates, recallCfg, already);
+          const block = buildRecallBlock(project, result.selected, recallCfg);
+          if (block) blocks.push(block);
+          const selectedIds = result.selected.map((c) => c.id);
+          cursor = { ...cursor, recalledIds: [...already, ...selectedIds].slice(-200) };
+          if (candidates.length > 0) {
+            await logger.info("recall", {
+              projectKey: project.key,
+              conversationId: input.conversationId,
+              userStep: latestUser.stepIndex,
+              invocationNum: Number(input?.invocationNum || 0),
+              candidates: candidates.length,
+              queryTerms: result.queryTermCount,
+              hits: result.hitCount,
+              topScore: Math.round(result.topScore * 100) / 100,
+              selected: result.selected.map((c) => ({ id: c.id, score: Math.round(c.score * 100) / 100 })),
+              tookMs: Math.round((performance.now() - startedAt) * 10) / 10,
+              inputKeys: Object.keys(input || {}).sort(),
+            });
+          }
+        }
+      }
+    }
+
+    if (cursorChanged) {
+      await atomicWriteJson(cursorFile, { ...cursor, updatedAt: Date.now() }, { dataDir: paths.dataDir });
+    }
+    return injectEnvelope(blocks.join("\n\n"));
   }
 
   if (event === "stop") {

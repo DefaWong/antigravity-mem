@@ -6,9 +6,12 @@ Lightweight, local-first, zero-dependency Markdown auto-memory & Auto Dream plug
 - **Zero npm dependencies** (pure Node.js ESM `.mjs`, Node 20+)
 - **Plain Markdown source of truth** under `~/.antigravity-mem/` (Obsidian / VS Code / Git friendly)
 - **Hook + Rules + Scoped Local MCP**:
-  - `SessionStart` / `PreInvocation`: instant (<10ms) local Markdown recall & post-compaction re-injection
+  - `SessionStart`: instant local injection of `user.md` + `MEMORY.md` index (and the topic file list)
+  - `PreInvocation`: per-turn **relevant topic recall** — on each new user request, a zero-model lexical ranker (identifier tokens + CJK bigrams, normalized BM25, relevance floor) injects up to 3 matching `topics/*.md` sections with staleness notes, never repeating a section within a conversation; plus post-compaction index re-injection
   - `rules/AGENTS.md`: teaches the agent when to recall topics on demand and when to proactively persist durable memory
   - `mcp_config.json` (`src/mcp-server.mjs`): zero-dependency Stdio MCP server strictly scoped to `~/.antigravity-mem/` (`memory_read`, `memory_search`, `memory_write`, `memory_delete`, `memory_status`, `memory_dream_snapshot`) with automatic secret redaction
+  - Extraction input includes a condensed **tool-activity digest** (commands + exit codes + short output excerpts, file paths touched, answers to agent questions) so infra access, working commands, and failure→fix pitfalls that only appear in tool calls are captured
+  - Silent background saves (extraction / Auto Dream) queue a one-time notice that the next user turn surfaces, so the user learns what was written and can correct it
   - `Stop`: smart fallback — skips if the model already called `memory_write` this turn; otherwise triggers silent `agy -p` (CLI) when available, or queues pending turns (and optionally launches a non-blocking background `flash` subagent in Desktop App when `stopFallback: true`) when turns accumulate or explicit remember cues appear
 
 ## Slash Commands
@@ -81,6 +84,9 @@ No configuration is needed out of the box. Override any defaults if desired:
   "dreamHintOnSessionStart": true,
   "batchTurns": 4,
   "dreamMinHours": 24,
-  "dreamMinSessions": 5
+  "dreamMinSessions": 5,
+  "extractToolActivity": true,
+  "notifyBackgroundSaves": true,
+  "recall": { "enabled": true, "maxItems": 3, "maxItemChars": 1500, "maxTotalChars": 4500, "minScore": 1.0 }
 }
 ```

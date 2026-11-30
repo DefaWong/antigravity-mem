@@ -2,6 +2,8 @@ import { existsSync, readFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { join, resolve } from "node:path";
 
+import { DEFAULT_RECALL_CONFIG } from "./recall.mjs";
+
 export const DEFAULT_CONFIG = {
   enabled: true,
   // "auto" prefers agy-cli (if installed) -> conversation-api (if LS env present) -> openai-compat (if configured).
@@ -34,6 +36,11 @@ export const DEFAULT_CONFIG = {
   dreamMinHours: 24,
   dreamMinSessions: 5,
   dreamMinLinesOrTopics: { lines: 80, topics: 2 },
+  // Tell the agent (once, on the next user turn) what silent background extraction / Auto Dream saved,
+  // so it can pass a one-line heads-up to the user (mirrors Claude Code's "memories saved" notice)
+  notifyBackgroundSaves: true,
+  // Per-turn relevant topic recall injected at PreInvocation (mirrors Claude Code's relevant_memories)
+  recall: { ...DEFAULT_RECALL_CONFIG },
   // Injection budgets (mirrors Claude Code's 200-line / ~20KB MEMORY.md cap)
   inject: {
     memoryMaxLines: 200,
@@ -93,6 +100,7 @@ export function getPaths(dataDir = resolveDataDir()) {
     pendingDir: join(stateDir, "pending"),
     locksDir: join(stateDir, "locks"),
     snapshotsDir: join(stateDir, "snapshots"),
+    noticesDir: join(stateDir, "notices"),
     logsDir: join(stateDir, "logs"),
     logFile: join(stateDir, "logs", "antigravity-mem.jsonl"),
     internalSessionsFile: join(stateDir, "internal-sessions.json"),

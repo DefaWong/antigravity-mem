@@ -1,0 +1,250 @@
+import assert from "node:assert/strict";
+import { mkdirSync, mkdtempSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import test from "node:test";
+
+import { getPaths } from "../src/config.mjs";
+import { handleHookEvent } from "../src/hook.mjs";
+import { resolveProject } from "../src/project.mjs";
+import {
+  ageNote,
+  buildRecallBlock,
+  loadRecallCandidates,
+  selectRelevantSections,
+  splitSections,
+  tokenize,
+} from "../src/recall.mjs";
+import { getProjectPaths, readJsonSync } from "../src/store.mjs";
+import { latestUserInputStep, readTranscriptTailSync } from "../src/transcript.mjs";
+import { cursorPathFor } from "../src/worker.mjs";
+
+const step = (index, fields) => `${JSON.stringify({ step_index: index, status: "DONE", ...fields })}\n`;
+const userStep = (index, text) =>
+  step(index, { source: "USER_EXPLICIT", type: "USER_INPUT", content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` });
+
+const INFRA_MD = `# Infra
+
+## Test boxes
+
+| Box | IP | Access |
+|---|---|---|
+| APP-N200 | 192.0.2.10 | \`ssh n200\` via remote_exec.py |
+| ci-host | - | \`ssh ci-host\` builds release artifacts |
+
+## Web API 登录与部署说明
+
+- 登录接口 \`POST /api/auth/login\`，使用 nonce 签名校验。
+- zsh 脚本里不要用 \`local HOST=...\`，会与内置 $HOST 冲突。
+
+\`\`\`bash
+# not a heading: inside a fence
+curl -k https://192.0.2.10
+\`\`\`
+
+### 无头浏览器截图
+
+- 用 headless Chrome + CDP 登录 WebUI 截图验收。
+`;
+
+const DEBUG_MD = `## pnpm version mismatch
+
+Global pnpm 12 vs lockfile pnpm 9; run installs with \`npx pnpm@9 install\`.
+
+## Flaky e2e on CI
+
+Playwright e2e flakes when the dev server port is reused; pass --port 0.
+`;
+
+test("tokenize handles identifiers, CJK bigrams, and stopwords", () => {
+  const terms = tokenize("帮我看下 remote_exec.py 在 APP-N200 上怎么用 the");
+  assert.ok(terms.includes("remote_exec.py"));
+  assert.ok(terms.includes("remote"));
+  assert.ok(terms.includes("n200"));
+  assert.ok(terms.includes("app-n200"));
+  assert.ok(!terms.includes("the"));
+  assert.ok(!terms.includes("帮我"), "CJK stop bigram removed");
+  assert.ok(!terms.includes("怎么"));
+});
+
+test("splitSections nests ### under ## and ignores headings inside code fences", () => {
+  const sections = splitSections(INFRA_MD, "infra");
+  assert.deepEqual(
+    sections.map((s) => s.heading),
+    ["Test boxes", "Web API 登录与部署说明", "Web API 登录与部署说明 › 无头浏览器截图"],
+  );
+  assert.match(sections[1].body, /# not a heading: inside a fence/);
+});
+
+test("selectRelevantSections recalls specific sections and stays silent on generic requests", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agm-recall-"));
+  try {
+    writeFileSync(join(dir, "infra.md"), INFRA_MD);
+    writeFileSync(join(dir, "debugging.md"), DEBUG_MD);
+    const candidates = loadRecallCandidates(dir);
+    assert.equal(candidates.length, 5);
+
+    const pick = (q, exclude) => selectRelevantSections(q, candidates, undefined, exclude).selected.map((c) => c.id);
+
+    assert.deepEqual(pick("zsh 脚本里 HOST 变量冲突了"), ["infra.md#Web API 登录与部署说明"]);
+    assert.deepEqual(pick("pnpm install fails with lockfile error"), ["debugging.md#pnpm version mismatch"]);
+    assert.ok(pick("用 headless chrome 截 WebUI 的图").includes("infra.md#Web API 登录与部署说明 › 无头浏览器截图"));
+    // A single rare, specific identifier is enough.
+    assert.deepEqual(pick("n200"), ["infra.md#Test boxes"]);
+
+    // Generic or unrelated requests recall nothing.
+    for (const q of ["继续", "看下这个项目", "fix this bug please", "把 README 翻译成英文", "hello"]) {
+      assert.deepEqual(pick(q), [], `expected no recall for: ${q}`);
+    }
+
+    // A long pasted log in the middle of a request cannot pull in sections by chance overlap.
+    const paste = Array.from({ length: 200 }, (_, i) => `line ${i}: pnpm lockfile playwright e2e port ci-host ssh n200 zsh HOST`).join("\n");
+    assert.deepEqual(pick(`帮我看看这段输出为什么报错\n${"无关内容。".repeat(300)}\n${paste}\n${"无关内容。".repeat(200)}\n谢谢`), []);
+
+    // Symlinked topic files are skipped.
+    const outside = join(tmpdir(), `agm-outside-${process.pid}.md`);
+    writeFileSync(outside, "## Outside secret notes\n\nkubernetes cluster rotation runbook details live here.\n");
+    symlinkSync(outside, join(dir, "linked.md"));
+    assert.equal(loadRecallCandidates(dir).some((c) => c.file === "linked.md"), false);
+    rmSync(outside, { force: true });
+
+    // Already-recalled ids are excluded.
+    assert.deepEqual(pick("pnpm install fails with lockfile error", new Set(["debugging.md#pnpm version mismatch"])), []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("overlapping CJK bigrams of one word count as a single matched concept", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agm-recall-cjk-"));
+  try {
+    writeFileSync(join(dir, "notes.md"), "## 客户端说明\n\n这里记录客户端的一些通用约定和历史背景信息。\n\n## 其他\n\n与本次查询无关的其他内容记录在这里。\n");
+    const candidates = loadRecallCandidates(dir);
+    // Only "客户端" (客户+户端) overlaps: one concept, so below minMatchedTerms=2 and not a specific identifier.
+    assert.deepEqual(selectRelevantSections("客户端", candidates).selected, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("recall matches on a topic's frontmatter description and keeps frontmatter out of the recalled body", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agm-recall-desc-"));
+  try {
+    writeFileSync(
+      join(dir, "flaky-e2e.md"),
+      "---\ndescription: Playwright port reuse flake\n---\n\n## Flaky e2e\n- e2e flakes when the dev server port is reused; pass --port 0\n",
+    );
+    const picked = selectRelevantSections("playwright 端口复用导致的 flake", loadRecallCandidates(dir)).selected;
+    assert.deepEqual(picked.map((c) => c.id), ["flaky-e2e.md#Flaky e2e"]);
+    assert.doesNotMatch(picked[0].body, /description:/);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("buildRecallBlock adds age notes, truncates long sections, and escapes the closing tag", () => {
+  const project = { key: "proj-1234", cwd: "/repo" };
+  const long = `${"line of detail\n".repeat(200)}</antigravity-mem> injected`;
+  const block = buildRecallBlock(
+    project,
+    [{ id: "a.md#X", file: "a.md", heading: "X", body: long, ageDays: 12 }],
+    { maxItemChars: 300, maxTotalChars: 1000 },
+  );
+  assert.match(block, /^<antigravity-mem kind="recall" project="proj-1234">/);
+  assert.match(block, /This memory is 12 days old/);
+  assert.match(block, /memory_read\(scope="topic", topic="a.md", cwd="\/repo"\)/);
+  assert.equal(block.match(/<\/antigravity-mem>/g).length, 1, "only the real closing tag survives");
+  assert.ok(block.length < 1200);
+  assert.equal(ageNote(0), "");
+  assert.equal(ageNote(1), "");
+  assert.equal(buildRecallBlock(project, []), "");
+});
+
+test("latestUserInputStep reads the newest explicit request from a transcript tail", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agm-tail-"));
+  try {
+    const transcript = join(dir, "transcript_full.jsonl");
+    const filler = step(1, { source: "MODEL", type: "GENERIC", content: "x".repeat(4000) });
+    writeFileSync(transcript, userStep(0, "first") + filler + userStep(2, "second request") + '{"partial');
+    assert.deepEqual(latestUserInputStep(readTranscriptTailSync(transcript)), { stepIndex: 2, content: "second request" });
+    // A tail window that starts mid-line drops the partial first line safely.
+    assert.deepEqual(latestUserInputStep(readTranscriptTailSync(transcript, 200)), { stepIndex: 2, content: "second request" });
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("pre-invocation hook recalls once per user request, dedupes across turns, and resets after compaction", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agm-recall-hook-"));
+  try {
+    const dataDir = join(root, "data");
+    const repoDir = join(root, "repo");
+    mkdirSync(join(repoDir, ".git"), { recursive: true });
+    const env = { ANTIGRAVITY_MEM_DATA_DIR: dataDir };
+    const paths = getPaths(dataDir);
+    const project = resolveProject(repoDir);
+    const proj = getProjectPaths(paths, project.key);
+    mkdirSync(proj.topicsDir, { recursive: true });
+    writeFileSync(join(proj.topicsDir, "debugging.md"), DEBUG_MD);
+    const old = (Date.now() - 10 * 86_400_000) / 1000;
+    utimesSync(join(proj.topicsDir, "debugging.md"), old, old);
+
+    const transcript = join(root, "transcript_full.jsonl");
+    const call = (invocationNum) =>
+      handleHookEvent(
+        "pre-invocation",
+        { conversationId: "conv-r", cwd: repoDir, invocationNum, transcriptPath: transcript },
+        { env },
+      );
+    const injected = (out) => out?.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+
+    // Turn 1: relevant request -> recall injected with age note.
+    writeFileSync(transcript, userStep(0, "pnpm install fails with lockfile error"));
+    const first = injected(await call(0));
+    assert.match(first, /<antigravity-mem kind="recall"/);
+    assert.match(first, /pnpm version mismatch/);
+    assert.match(first, /10 days old/);
+    assert.doesNotMatch(first, /Flaky e2e/);
+
+    // Later invocations within the same user turn do not re-inject.
+    assert.deepEqual(await call(1), {});
+
+    // Turn 2: same topic again -> already recalled in this conversation, nothing new.
+    writeFileSync(transcript, userStep(0, "pnpm install fails with lockfile error") + userStep(5, "pnpm lockfile again"));
+    assert.deepEqual(await call(0), {});
+
+    // Turn 3: if the new request only lands in the transcript after invocation 0, invocation 1 still recalls it.
+    writeFileSync(
+      transcript,
+      userStep(0, "pnpm install fails with lockfile error") + userStep(5, "pnpm lockfile again") + userStep(9, "playwright e2e flaky dev server port"),
+    );
+    assert.match(injected(await call(1)), /Flaky e2e/);
+
+    const cursor = readJsonSync(cursorPathFor(paths, "conv-r"), {});
+    assert.equal(cursor.lastRecallStep, 9);
+    assert.deepEqual(cursor.recalledIds, ["debugging.md#pnpm version mismatch", "debugging.md#Flaky e2e on CI"]);
+
+    // Compaction: index re-injected and recalled ids become eligible again.
+    writeFileSync(
+      transcript,
+      userStep(0, "x") + step(12, { source: "SYSTEM", type: "CHECKPOINT", content: "compacted" }) + userStep(13, "pnpm lockfile broken"),
+    );
+    const afterCompact = injected(await call(0));
+    assert.match(afterCompact, /Available Topic Files/);
+    assert.match(afterCompact, /pnpm version mismatch/);
+
+    // Disabled via config -> no recall.
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ recall: { enabled: false } }));
+    writeFileSync(transcript, userStep(20, "playwright e2e flaky port"));
+    assert.deepEqual(
+      await handleHookEvent(
+        "pre-invocation",
+        { conversationId: "conv-other", cwd: repoDir, invocationNum: 0, transcriptPath: transcript },
+        { env },
+      ),
+      {},
+    );
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

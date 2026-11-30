@@ -1,4 +1,4 @@
-import { existsSync, openSync, readFileSync, readSync, closeSync } from "node:fs";
+import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -55,6 +55,52 @@ export function readTranscriptHeadSync(transcriptPath, maxBytes = 32_768) {
   } catch {
     return "";
   }
+}
+
+/** Read only the last `maxBytes` of a transcript synchronously, dropping a leading partial line. */
+export function readTranscriptTailSync(transcriptPath, maxBytes = 524_288) {
+  const path = resolveFullTranscriptPath(transcriptPath);
+  if (!path || !existsSync(path)) return "";
+  try {
+    const fd = openSync(path, "r");
+    try {
+      const size = fstatSync(fd).size;
+      const start = Math.max(0, size - maxBytes);
+      const length = size - start;
+      const buf = Buffer.alloc(length);
+      const bytesRead = readSync(fd, buf, 0, length, start);
+      let text = buf.subarray(0, bytesRead).toString("utf8");
+      if (start > 0) {
+        const nl = text.indexOf("\n");
+        text = nl >= 0 ? text.slice(nl + 1) : "";
+      }
+      return text;
+    } finally {
+      closeSync(fd);
+    }
+  } catch {
+    return "";
+  }
+}
+
+/**
+ * Return the latest explicit user request `{ stepIndex, content }` in a JSONL chunk, or null.
+ * Tolerates a partially flushed trailing line.
+ */
+export function latestUserInputStep(jsonl) {
+  let latest = null;
+  for (const line of String(jsonl || "").split("\n")) {
+    if (!line.includes('"USER_INPUT"')) continue;
+    try {
+      const step = JSON.parse(line);
+      if (step.type === "USER_INPUT" && step.source === "USER_EXPLICIT" && Number.isInteger(step.step_index)) {
+        latest = { stepIndex: step.step_index, content: unwrapUserRequest(step.content || "") };
+      }
+    } catch {
+      // Ignore partial line.
+    }
+  }
+  return latest;
 }
 
 export function parseJsonlSteps(jsonl) {

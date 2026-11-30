@@ -19,6 +19,7 @@ import {
   markDreamCompleted,
   readJsonSync,
   readMemorySnapshot,
+  recordBackgroundSaveNotice,
   recordSessionActivity,
 } from "./store.mjs";
 import { extractIncrementalTurns, readOpeningUserPromptSync, resolveFullTranscriptPath } from "./transcript.mjs";
@@ -35,6 +36,18 @@ export function safeId(value) {
 
 export function cursorPathFor(paths, conversationId) {
   return join(paths.cursorsDir, `${safeId(conversationId)}.json`);
+}
+
+// The PreInvocation hook owns these cursor fields and may update them while a worker's model call is in flight.
+const HOOK_OWNED_CURSOR_FIELDS = ["lastCheckpoint", "lastRecallStep", "recalledIds"];
+
+async function writeCursor(paths, cursorFile, data) {
+  const onDisk = readJsonSync(cursorFile, null) || {};
+  const merged = { ...data };
+  for (const field of HOOK_OWNED_CURSOR_FIELDS) {
+    if (onDisk[field] !== undefined) merged[field] = onDisk[field];
+  }
+  await atomicWriteJson(cursorFile, merged, { dataDir: paths.dataDir });
 }
 
 export function hasExplicitRememberIntent(turns) {
@@ -196,6 +209,9 @@ export async function runAutoDreamForProject(
     }
 
     await markDreamCompleted(paths, project);
+    if (config.notifyBackgroundSaves !== false && applied) {
+      await recordBackgroundSaveNotice(paths, project, { kind: "dream", reason: patch.reason, applied, snapshotDir });
+    }
 
     await logger.info("dream_completed", {
       projectKey: project.key,
@@ -286,7 +302,7 @@ export async function processStopJob(
       now,
     });
     if (!gate.run) {
-      await atomicWriteJson(cursorFile, updatedCursor, { dataDir: paths.dataDir });
+      await writeCursor(paths, cursorFile, updatedCursor);
       await logger.debug("extract_deferred", {
         projectKey: project.key,
         conversationId,
@@ -317,7 +333,7 @@ export async function processStopJob(
       });
     } catch (err) {
       // Preserve redacted pendingTurns and cursor progress so a later Stop retries cleanly.
-      await atomicWriteJson(cursorFile, updatedCursor, { dataDir: paths.dataDir });
+      await writeCursor(paths, cursorFile, updatedCursor);
       await logger.error("extract_runner_failed", err, {
         projectKey: project.key,
         conversationId,
@@ -330,7 +346,7 @@ export async function processStopJob(
     try {
       patch = parseJsonResponse(result.output, { additiveOnly: true });
     } catch (err) {
-      await atomicWriteJson(cursorFile, updatedCursor, { dataDir: paths.dataDir });
+      await writeCursor(paths, cursorFile, updatedCursor);
       await logger.error("extract_parse_failed", err, { projectKey: project.key, conversationId });
       return { status: "parse_failed", error: err?.message || String(err) };
     }
@@ -340,7 +356,7 @@ export async function processStopJob(
       applied = await applyMemoryPatch(paths, project, patch, { expectedMtimes: snapshot.fileMtimes });
       if (applied.conflicts.length > 0) {
         // An intervening edit modified a target memory file while the model ran; keep pendingTurns for retry.
-        await atomicWriteJson(cursorFile, updatedCursor, { dataDir: paths.dataDir });
+        await writeCursor(paths, cursorFile, updatedCursor);
         await logger.warn("extract_conflict_retry_later", {
           projectKey: project.key,
           conversationId,
@@ -357,18 +373,17 @@ export async function processStopJob(
 
     // Clear only the turns that were actually included in the extraction prompt; retain any truncated tail.
     const remainingTurns = pendingTurns.slice(includedCount);
-    await atomicWriteJson(
-      cursorFile,
-      {
-        ...updatedCursor,
-        pendingTurns: remainingTurns,
-        pendingStepDelta: remainingTurns.length > 0 ? effectiveStepDelta : 0,
-        lastExtractedAt: now,
-      },
-      { dataDir: paths.dataDir },
-    );
+    await writeCursor(paths, cursorFile, {
+      ...updatedCursor,
+      pendingTurns: remainingTurns,
+      pendingStepDelta: remainingTurns.length > 0 ? effectiveStepDelta : 0,
+      lastExtractedAt: now,
+    });
 
     await recordSessionActivity(paths, project, conversationId);
+    if (config.notifyBackgroundSaves !== false && applied) {
+      await recordBackgroundSaveNotice(paths, project, { kind: "extract", reason: patch.reason, applied });
+    }
 
     await logger.info("extract_completed", {
       projectKey: project.key,

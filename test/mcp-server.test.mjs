@@ -333,7 +333,7 @@ test("MCP memory_write avoids cross-conversation attribution, separates lastMcpW
 
     // Default Desktop config (stopFallback="off", inlineSync.enabled=true) reports extractionMode "desktop-inline"
     const inlineStatus = await callTool("memory_status", { cwd: repoDir });
-    assert.equal(inlineStatus.version, "0.3.0");
+    assert.equal(inlineStatus.version, "0.4.4");
     assert.equal(inlineStatus.extractionMode, "desktop-inline");
     assert.equal(inlineStatus.settings.inlineSync.enabled, true);
     assert.equal(inlineStatus.warnings.length, 0);

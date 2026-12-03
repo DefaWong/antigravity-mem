@@ -1,7 +1,7 @@
 {
   "name": "antigravity-mem",
   "displayName": "Memory",
-  "version": "0.3.0",
+  "version": "0.4.4",
   "logo": "assets/logo.svg",
   "description": "Lightweight local-first Markdown auto-memory and Auto Dream consolidation for Antigravity, inspired by Claude Code and Codex.",
   "suggestedPrompts": [

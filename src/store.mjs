@@ -10,6 +10,11 @@ const SAFE_TOPIC_NAME = /^[a-z0-9][a-z0-9_-]{0,47}\.md$/;
 const SAFE_BATCH_ID = /^[a-zA-Z0-9._-]{1,100}$/;
 const IN_FLIGHT_PENDING_GRACE_MS = 30 * 60_000;
 
+/** A batch that has been handed to an agent at some point (inline-sync injection or Stop-fallback dispatch). */
+function wasPendingBatchHandedToAgent(batch) {
+  return Number(batch?.inlineClaimedAt || 0) > 0 || Number(batch?.dispatchedAt || 0) > 0;
+}
+
 /**
  * Resolve the existing global user memory file for reading:
  * prefers canonical `USER.md`, falling back to legacy `user.md` on case-sensitive filesystems.
@@ -551,6 +556,7 @@ export async function recordMcpWriteActivity(
     const clean = String(cid || "").trim();
     if (clean && !allConvIds.includes(clean)) allConvIds.push(clean);
   }
+  let cleared = null;
   await withLock(
     paths.locksDir,
     `project-${project.key}`,
@@ -574,11 +580,12 @@ export async function recordMcpWriteActivity(
         ...(clearPending ? { lastExtractAt: now } : {}),
       });
       if (clearPending) {
-        await clearPendingExtract(paths, project.key, clearTarget, { alreadyLocked: true });
+        cleared = await clearPendingForAgent(paths, project.key, clearTarget, { alreadyLocked: true });
       }
     },
     { waitMs: 5000 },
   );
+  return cleared;
 }
 
 function describeAppliedFiles(applied) {
@@ -900,6 +907,38 @@ export async function clearPendingExtract(paths, projectKey, batchIdOrIds = "", 
   if (!locked.acquired) {
     throw new Error(`Timed out waiting for project lock while clearing pending batches for ${projectKey}`);
   }
+}
+
+/**
+ * Clear pending batches on an agent's request (`memory_write(clearPending=true)` / `memory_delete(scope="pending")`).
+ * Explicit ids are cleared as given. With no ids, only batches that were already handed to an agent are cleared, so
+ * a bare `clearPending=true` can never drop batches nobody has looked at; wiping the whole queue takes `all: true`.
+ * `target` must already be validated by `resolvePendingClearArg`.
+ */
+export async function clearPendingForAgent(
+  paths,
+  projectKey,
+  target = "",
+  { all = false, alreadyLocked = false } = {},
+) {
+  const run = async () => {
+    const before = listPendingBatchesSync(paths, projectKey);
+    const explicit = Array.isArray(target) ? target : target ? [target] : null;
+    const ids = explicit ?? before.filter((b) => all || wasPendingBatchHandedToAgent(b)).map((b) => b.batchId);
+    await clearPendingExtract(paths, projectKey, ids, { alreadyLocked: true });
+    const clearedBatchIds = ids.filter((id) => before.some((b) => b.batchId === id));
+    return {
+      clearedBatchIds,
+      pendingRemaining: before.length - clearedBatchIds.length,
+      scope: explicit ? "ids" : all ? "all" : "handed",
+    };
+  };
+  if (alreadyLocked) return run();
+  const locked = await withLock(paths.locksDir, `project-${projectKey}`, run, { waitMs: 5000 });
+  if (!locked.acquired) {
+    throw new Error(`Timed out waiting for project lock while clearing pending batches for ${projectKey}`);
+  }
+  return locked.value;
 }
 
 /**

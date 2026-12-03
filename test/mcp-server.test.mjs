@@ -500,6 +500,48 @@ test("MCP memory_write avoids cross-conversation attribution, separates lastMcpW
     const lsStatus = await callTool("memory_status", { cwd: repoDir });
     assert.equal(lsStatus.extractionMode, "headless:conversation-api");
     assert.equal(lsStatus.hookHeadlessBackend, "conversation-api");
+
+    // A bare clearPending=true / memory_delete(scope="pending") with no ids only clears batches that were already
+    // handed to an agent; batches nobody has looked at survive unless the whole queue is discarded with all=true.
+    const wiped = await callTool("memory_delete", { scope: "pending", all: true, cwd: repoDir });
+    assert.equal(wiped.pendingRemaining, 0);
+    const unseen = await savePendingExtract(paths, project, {
+      conversationId: "conv-unseen",
+      trigger: "deep_work_turn",
+      turns: [{ role: "user", stepIndex: 0, content: "never shown to any agent" }],
+    });
+    const handed = await savePendingExtract(paths, project, {
+      conversationId: "conv-handed",
+      trigger: "deep_work_turn",
+      turns: [{ role: "user", stepIndex: 0, content: "shown to the agent via inline sync" }],
+    });
+    writeFileSync(
+      handed.path,
+      JSON.stringify({ ...JSON.parse(readFileSync(handed.path, "utf8")), inlineClaimedAt: Date.now() }),
+    );
+
+    const bareClear = { scope: "topic", topic: "deploy.md", mode: "append", cwd: repoDir, clearPending: true };
+    const bareWrite = await callTool("memory_write", { ...bareClear, content: "- bare clearPending" });
+    assert.deepEqual(bareWrite.clearedBatchIds, [handed.batchId]);
+    assert.equal(bareWrite.pendingRemaining, 1);
+    assert.deepEqual(
+      (await callTool("memory_read", { scope: "pending", cwd: repoDir })).batchIds,
+      [unseen.batchId],
+      "a bare clearPending=true must never drop a batch that was not handed to an agent",
+    );
+
+    const bareWriteAgain = await callTool("memory_write", { ...bareClear, content: "- bare clearPending again" });
+    assert.deepEqual(bareWriteAgain.clearedBatchIds, []);
+    assert.match(bareWriteAgain.hint, /cleared nothing/);
+
+    const bareDelete = await callTool("memory_delete", { scope: "pending", cwd: repoDir });
+    assert.deepEqual(bareDelete.clearedBatchIds, []);
+    assert.match(bareDelete.hint, /all=true/);
+    assert.equal((await callTool("memory_read", { scope: "pending", cwd: repoDir })).batchCount, 1);
+
+    const discardAll = await callTool("memory_delete", { scope: "pending", all: true, cwd: repoDir });
+    assert.deepEqual(discardAll.clearedBatchIds, [unseen.batchId]);
+    assert.equal((await callTool("memory_read", { scope: "pending", cwd: repoDir })).hasPending, false);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

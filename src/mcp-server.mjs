@@ -21,7 +21,7 @@ import {
   appendToMemoryBody,
   assertWithinDataDir,
   atomicWriteText,
-  clearPendingExtract,
+  clearPendingForAgent,
   composeTopicContent,
   createDreamSnapshot,
   getProjectPaths,
@@ -152,7 +152,8 @@ export const TOOL_DEFINITIONS = [
         },
         clearPending: {
           type: "boolean",
-          description: "If true, clear queued pending turns (scoped to batchId/batchIds if provided) after saving.",
+          description:
+            "If true, clear queued pending batches after saving: the ones named by batchId/batchIds, or, when no id is given, only batches that were already handed to you (never ones you have not seen).",
         },
         batchId: {
           type: "string",
@@ -181,7 +182,8 @@ export const TOOL_DEFINITIONS = [
         scope: {
           type: "string",
           enum: ["user", "project", "topic", "pending"],
-          description: "Target to delete from ('topic' with no matchText deletes the whole topic file; 'pending' clears queued extraction turns).",
+          description:
+            "Target to delete from ('topic' with no matchText deletes the whole topic file; 'pending' clears queued extraction batches: the ones named by batchId/batchIds, or with no id only batches already handed to you).",
         },
         topic: {
           type: "string",
@@ -199,6 +201,11 @@ export const TOOL_DEFINITIONS = [
           type: "array",
           items: { type: "string" },
           description: "Optional list of pending batchIds when scope='pending' to clear only those batches.",
+        },
+        all: {
+          type: "boolean",
+          description:
+            "scope='pending' only: discard EVERY queued batch, including ones nobody has processed. Use only when the user explicitly asks to drop the whole queue.",
         },
         cwd: {
           type: "string",
@@ -508,8 +515,18 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
     }
 
     const batchId = typeof clearTarget === "string" ? clearTarget : "";
-    const batchIdList = Array.isArray(clearTarget) ? clearTarget : batchId ? [batchId] : [];
-    // Collect all unique source conversationIds from every explicitly targeted pending batch
+    // clearPending with no ids only covers batches already handed to an agent (never ones nobody has looked at).
+    const handedOnly = Boolean(args?.clearPending) && clearTarget === "";
+    const batchIdList = Array.isArray(clearTarget)
+      ? clearTarget
+      : batchId
+        ? [batchId]
+        : handedOnly
+          ? listPendingBatchesSync(paths, project.key)
+              .filter((b) => b.inlineClaimedAt || b.dispatchedAt)
+              .map((b) => b.batchId)
+          : [];
+    // Collect all unique source conversationIds from every targeted pending batch
     // so multi-batch `batchIds` drains still count all contributing sessions toward Auto Dream.
     const pendingConversationIds = [];
     for (const id of batchIdList) {
@@ -518,13 +535,21 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       if (cid && !pendingConversationIds.includes(cid)) pendingConversationIds.push(cid);
     }
     const explicitConversationId = String(args?.conversationId || env.ANTIGRAVITY_CONVERSATION_ID || "").trim();
-    await recordMcpWriteActivity(paths, project, {
+    const cleared = await recordMcpWriteActivity(paths, project, {
       conversationId: explicitConversationId,
       conversationIds: pendingConversationIds,
       clearPending: Boolean(args?.clearPending),
       batchId: args?.batchId,
       batchIds: args?.batchIds,
     });
+    if (cleared && cleared.scope === "handed" && cleared.clearedBatchIds.length === 0 && cleared.pendingRemaining > 0) {
+      governanceHint = [
+        governanceHint,
+        `clearPending=true cleared nothing: no batchId/batchIds were given and none of the ${cleared.pendingRemaining} queued batch(es) had been handed to you. Pass the batchIds you actually processed (see memory_read(scope="pending")).`,
+      ]
+        .filter(Boolean)
+        .join(" ");
+    }
     await logger.info("mcp_memory_write", {
       scope,
       mode,
@@ -543,6 +568,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       clearedPending: Boolean(args?.clearPending),
       ...(batchId && args?.clearPending ? { batchId } : {}),
       ...(Array.isArray(clearTarget) && args?.clearPending ? { batchIds: clearTarget } : {}),
+      ...(cleared ? { clearedBatchIds: cleared.clearedBatchIds, pendingRemaining: cleared.pendingRemaining } : {}),
       ...(governanceHint ? { hint: governanceHint } : {}),
     };
   }
@@ -554,18 +580,29 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
     if (scope === "pending") {
       const clearTarget = resolvePendingClearArg(args?.batchId, args?.batchIds);
       const batchId = typeof clearTarget === "string" ? clearTarget : "";
-      await clearPendingExtract(paths, project.key, clearTarget);
+      const cleared = await clearPendingForAgent(paths, project.key, clearTarget, { all: args?.all === true });
       await logger.info("mcp_pending_cleared", {
         projectKey: project.key,
+        clearScope: cleared.scope,
+        cleared: cleared.clearedBatchIds.length,
         ...(batchId ? { batchId } : {}),
         ...(Array.isArray(clearTarget) ? { batchIds: clearTarget } : {}),
       });
+      const nothingHanded =
+        cleared.scope === "handed" && cleared.clearedBatchIds.length === 0 && cleared.pendingRemaining > 0;
       return {
         ok: true,
         scope: "pending",
         cleared: true,
         ...(batchId ? { batchId } : {}),
         ...(Array.isArray(clearTarget) ? { batchIds: clearTarget } : {}),
+        clearedBatchIds: cleared.clearedBatchIds,
+        pendingRemaining: cleared.pendingRemaining,
+        ...(nothingHanded
+          ? {
+              hint: `Nothing was cleared: no batchId/batchIds were given and none of the ${cleared.pendingRemaining} queued batch(es) had been handed to you. Pass the batchIds you processed, or all=true to discard the whole queue.`,
+            }
+          : {}),
       };
     }
 

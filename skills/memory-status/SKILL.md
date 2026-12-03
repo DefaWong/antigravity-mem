@@ -13,7 +13,7 @@ Inspect `antigravity-mem` health and diagnostics for the active workspace in a s
 1. Call `memory_status(cwd="<active workspace path>")` on the `antigravity-mem_memory` MCP server.
    - Do **NOT** run `cli.mjs`, shell scripts, or inspect plugin source files.
 2. Reply concisely with:
-   - **Health & Storage**: `healthy`, `version`, `dataDir`, whether `config.json` exists, and key active settings (`stopFallback`, `extractModel`, `dreamModel`, `dreamThreshold`).
-   - **Memory Footprint**: `user.md` line count, current project key, `MEMORY.md` line count, and listed `topics/*.md` files.
-   - **Queue & Maintenance**: `pendingBatchesCount` / `pendingTurnsCount` (mention `/memory-sync` if pending batches exist), `sessionsSinceDream`, and `dreamDue` (mention `/memory-dream` if due).
+   - **Health & Storage**: `healthy`, `version`, `extractionMode`, `warnings` (highlight prominently if non-empty!), `dataDir`, whether `config.json` exists, and key active settings (`inlineSync`, `stopFallback`, `stopFallbackCooldownMinutes`, `pendingHintOnSessionStart`, `extractModel`, `dreamModel`, `dreamThreshold`).
+   - **Memory Footprint**: `USER.md` line count, current project key, `MEMORY.md` line count, and listed `topics/*.md` files.
+   - **Queue & Maintenance**: `pendingBatchesCount` / `pendingTurnsCount` (`pendingHintDue`, mention `/memory-sync` if pending batches exist), `lastExtractAt` vs `lastMcpWriteAt`, `sessionsSinceDream`, and `dreamDue` (mention `/memory-dream` if due).
    - **Recent Events**: briefly highlight the most recent hook/MCP events or any warnings/errors from `recentEvents`.

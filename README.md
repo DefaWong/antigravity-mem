@@ -2,23 +2,25 @@
 
 Lightweight, local-first, zero-dependency Markdown auto-memory & Auto Dream plugin for **Google Antigravity** — inspired by Claude Code Auto Memory + Auto Dream, with Codex v2 anti-overgeneralization discipline.
 
-- **Zero external API keys & zero external databases** — reuses Antigravity's own agent loop natively (Antigravity Desktop App via Flash subagent + local MCP; `agy` CLI via silent detached `agy -p`)
+- **Zero external API keys & zero external databases** — **automatic dual-mode compatibility**:
+  - When a usable **`agy` CLI** is detected locally (`which agy`, `~/.local/bin/agy`, `/opt/homebrew/bin/agy`, or `~/.antigravity-mem/bin/agy`), automatically runs in **100% silent `headless:agy-cli` mode** (detached background extraction + automatic Auto Dream + instant temp-session cleanup via `agy conversations clean --yes <id>`, sharing Antigravity's native keyring login with 0 chat interruption and 0 session residue)
+  - When `agy` CLI is absent or temporarily unavailable/unauthenticated (automatic circuit-breaker handoff), seamlessly falls back to **zero-interruption `desktop-inline` mode** (no post-turn continuations, no noisy subagent popups)
 - **Zero npm dependencies** (pure Node.js ESM `.mjs`, Node 20+)
 - **Plain Markdown source of truth** under `~/.antigravity-mem/` (Obsidian / VS Code / Git friendly)
 - **Hook + Rules + Scoped Local MCP**:
-  - `SessionStart`: instant local injection of `user.md` + `MEMORY.md` index (and the topic file list)
-  - `PreInvocation`: per-turn **relevant topic recall** — on each new user request, a zero-model lexical ranker (identifier tokens + CJK bigrams, normalized BM25, relevance floor) injects up to 3 matching `topics/*.md` sections with staleness notes, never repeating a section within a conversation; plus post-compaction index re-injection
-  - `rules/AGENTS.md`: teaches the agent when to recall topics on demand and when to proactively persist durable memory
-  - `mcp_config.json` (`src/mcp-server.mjs`): zero-dependency Stdio MCP server strictly scoped to `~/.antigravity-mem/` (`memory_read`, `memory_search`, `memory_write`, `memory_delete`, `memory_status`, `memory_dream_snapshot`) with automatic secret redaction
-  - Extraction input includes a condensed **tool-activity digest** (commands + exit codes + short output excerpts, file paths touched, answers to agent questions) so infra access, working commands, and failure→fix pitfalls that only appear in tool calls are captured
-  - Silent background saves (extraction / Auto Dream) queue a one-time notice that the next user turn surfaces, so the user learns what was written and can correct it
-  - `Stop`: smart fallback — skips if the model already called `memory_write` this turn; otherwise triggers silent `agy -p` (CLI) when available, or queues pending turns (and optionally launches a non-blocking background `flash` subagent in Desktop App when `stopFallback: true`) when turns accumulate or explicit remember cues appear
+  - `SessionStart`: instant local injection of `USER.md` + `MEMORY.md` index (deduplicating already-indexed topics) + non-intrusive `Auto Dream Ready` note (or opt-in maintenance hints when `inlineSync` is disabled)
+  - `PreInvocation`: per-turn **relevant topic recall** — on each new user request, a zero-model lexical ranker (identifier tokens + CJK bigrams with compound-phrase awareness, normalized BM25, relevance floor) injects up to 3 matching `topics/*.md` sections with staleness notes, never repeating a section within a conversation; plus **zero-interruption inline sync** (silently folds any missed pending batches into the next user turn, atomically claimed with retry cooldown), **in-turn anti-forget nudge** (once per deep multi-step turn before the final reply), and post-compaction index re-injection
+  - `rules/AGENTS.md`: teaches the agent when to recall topics on demand, when to proactively persist durable memory (infra, build/release/deploy workflows, debugging pitfalls, architecture & user-confirmed UX conventions, and follow-up revisions), and how to write bilingual descriptions for reliable recall
+  - `mcp_config.json` (`src/mcp-server.mjs`): zero-dependency Stdio MCP server strictly scoped to `~/.antigravity-mem/` (`memory_read`, `memory_search`, `memory_write`, `memory_delete`, `memory_status`, `memory_dream_snapshot`) with automatic secret redaction, multi-batch `batchIds` clearing, append-governance hints, and extraction backlog warnings
+  - Extraction input includes a condensed **tool-activity digest** (commands + exit codes + short output excerpts, including completed background tasks, file paths touched, and answers to agent questions) so infra access, working commands, and failure→fix pitfalls that only appear in tool calls are captured
+  - Silent headless background saves (extraction / Auto Dream) queue a one-time notice that the next user turn surfaces, so the user learns what was written and can correct it
+  - `Stop`: zero-interruption by default — checks fine-grained `memory_write` coverage (user-only writes and mid-turn writes followed by further work don't drop project extraction); dispatches silent detached `agy -p` / `conversation-api` / `openai-compat` when available, or in Desktop App quietly queues redacted pending batches for next-turn `inlineSync` (returning `{}` with zero interruption; optional `stopFallback`: `"off" | "explicit" | "smart" | "always"`, default `"off"`) with automatic TTL/count hygiene
 
 ## Slash Commands
 
 - `/memory` — Inspect, search, remember, or forget stored memories (also auto-invocable by the agent)
-- `/memory-status` — One-call plugin health, memory file stats, pending queue count, Auto Dream readiness, and recent logs
-- `/memory-sync` — Extract durable memories from queued pending turns (ideal when `stopFallback: false`) and clear processed batches
+- `/memory-status` — One-call plugin health, extraction mode, backlog warnings, memory file stats, pending queue count, Auto Dream readiness, and recent logs
+- `/memory-sync` — Extract durable memories from queued pending turns and clear processed batches
 - `/memory-dream` — Run Auto Dream consolidation with automatic rollback snapshot backup
 
 ## Storage Layout (`~/.antigravity-mem/`)
@@ -28,7 +30,7 @@ Override with `ANTIGRAVITY_MEM_DATA_DIR`.
 ```text
 ~/.antigravity-mem/
 ├── config.json                      # Optional overrides
-├── user.md                          # Cross-project personal preferences & workflow habits
+├── USER.md                          # Cross-project personal preferences & workflow habits (legacy user.md auto-migrated)
 ├── projects/<repo-slug>-<hash8>/
 │   ├── MEMORY.md                    # Short always-relevant facts + auto-generated "## Topic Index"; injected at SessionStart (<= 200 lines / 20KB)
 │   ├── .project.json                # Metadata & Auto Dream counters
@@ -50,7 +52,7 @@ Override with `ANTIGRAVITY_MEM_DATA_DIR`.
   ```
 
 - **The index maintains itself.** `MEMORY.md`'s `## Topic Index` is regenerated from the topic files' descriptions on every write or delete, so it can never drift from, or lose track of, what is stored. Existing hand-written index lines are reused as descriptions until a topic gets its own.
-- **Background extraction only adds.** It can create or append to topics and append bullets to `MEMORY.md` (under `## Recent Additions`) and `user.md`; whole-file rewrites and deletions are reserved for Auto Dream, which snapshots first.
+- **Background extraction only adds.** It can create or append to topics and append bullets to `MEMORY.md` (under `## Recent Additions`) and `USER.md`; whole-file rewrites and deletions are reserved for Auto Dream, which snapshots first.
 
 ## Quick Start
 
@@ -80,7 +82,25 @@ No configuration is needed out of the box. Override any defaults if desired:
 {
   "extractModel": "flash",
   "dreamModel": "flash",
-  "stopFallback": false,
+  "agyModel": "",
+  "agyEffort": "low",
+  "stopFallback": "off",
+  "inlineSync": {
+    "enabled": true,
+    "nudgeMinInvocations": 8,
+    "maxBatchesPerTurn": 3,
+    "maxChars": 3600,
+    "cooldownMinutes": 0,
+    "retryCooldownMinutes": 10
+  },
+  "stopFallbackCooldownMinutes": 20,
+  "smartDeepWorkSteps": 18,
+  "smartBatchTurns": 6,
+  "pendingHintOnSessionStart": true,
+  "pendingHintMinBatches": 3,
+  "pendingHintCooldownHours": 4,
+  "pendingMaxAgeDays": 14,
+  "pendingMaxBatches": 30,
   "dreamHintOnSessionStart": true,
   "batchTurns": 4,
   "dreamMinHours": 24,

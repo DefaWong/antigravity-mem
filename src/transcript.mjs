@@ -3,8 +3,15 @@ import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
 import { basename, dirname, join } from "node:path";
 
-import { stripInjectedMemory, unwrapUserRequest } from "./redact.mjs";
-import { DEFAULT_TOOL_DIGEST_MAX_CHARS, renderToolDigest, summarizeToolCall } from "./tool-digest.mjs";
+import { extractUserTurnText, stripInjectedMemory, unwrapUserRequest } from "./redact.mjs";
+import {
+  DEFAULT_TOOL_DIGEST_MAX_CHARS,
+  extractBackgroundTaskLaunchFast,
+  parseBackgroundTaskResult,
+  renderToolDigest,
+  summarizeBackgroundTaskCompletion,
+  summarizeToolCall,
+} from "./tool-digest.mjs";
 
 const IN_PROGRESS_STATUSES = new Set(["PENDING", "QUEUED", "WAITING", "RUNNING", "GENERATING"]);
 
@@ -182,6 +189,25 @@ export function extractIncrementalTurns(
   let toolEntries = [];
   let toolStartStep = null;
   let openCalls = [];
+  // Track pre-cursor background task launches & unconsumed calls without full-body redaction on old steps.
+  let priorOpenCalls = [];
+  let handedOffPriorCalls = false;
+  let lastPriorUserContent = "";
+  let matchedPriorBgTask = false;
+  let matchedPriorBgUser = "";
+  const bgCommands = new Map();
+  const bgOriginUsers = new Map();
+  const bgTasks = new Map();
+
+  const recordToolEntry = (entry, stepIndex) => {
+    if (!entry) return;
+    if (toolStartStep === null) toolStartStep = stepIndex;
+    toolEntries.push(entry);
+    if (entry.taskId) {
+      if (entry.command) bgCommands.set(entry.taskId, entry.command);
+      bgTasks.set(entry.taskId, { command: entry.command || "", entry, flushed: false });
+    }
+  };
 
   const settleOpenCalls = () => {
     // Calls whose result step never arrived (interrupted turn) are still worth recording as attempted.
@@ -195,13 +221,44 @@ export function extractIncrementalTurns(
     settleOpenCalls();
     const content = stripInjectedMemory(renderToolDigest(toolEntries, toolDigestMaxChars));
     if (content) turns.push({ stepIndex: toolStartStep, role: "tool", content });
+    for (const tracked of bgTasks.values()) tracked.flushed = true;
     toolEntries = [];
     toolStartStep = null;
   };
 
   for (const step of parseJsonlSteps(jsonl)) {
     const index = Number(step.step_index);
-    if (!Number.isInteger(index) || index <= afterStep) continue;
+    if (!Number.isInteger(index)) continue;
+
+    // Fast-path pre-cursor scan: preserve originating user request, remaining open calls, and background task IDs.
+    if (index <= afterStep) {
+      if (step.type === "USER_INPUT" && step.source === "USER_EXPLICIT") {
+        const text = extractUserTurnText(step.content);
+        if (text) lastPriorUserContent = text;
+        priorOpenCalls = [];
+      } else if (includeTools) {
+        if (step.type === "PLANNER_RESPONSE") {
+          priorOpenCalls = Array.isArray(step.tool_calls) ? [...step.tool_calls] : [];
+        } else if (step.type === "GENERIC" && priorOpenCalls.length > 0) {
+          const call = priorOpenCalls.shift();
+          const bg = extractBackgroundTaskLaunchFast(call, step);
+          if (bg) {
+            bgCommands.set(bg.taskId, bg.command);
+            if (lastPriorUserContent) bgOriginUsers.set(bg.taskId, lastPriorUserContent);
+          }
+        }
+      }
+      continue;
+    }
+
+    // Carry over any remaining tool_calls from a PLANNER_RESPONSE that straddled `afterStep` (e.g. parallel memory_write + run_command).
+    if (!handedOffPriorCalls) {
+      handedOffPriorCalls = true;
+      if (includeTools && priorOpenCalls.length > 0) {
+        openCalls = priorOpenCalls;
+        priorOpenCalls = [];
+      }
+    }
 
     const isUser = step.type === "USER_INPUT" && step.source === "USER_EXPLICIT";
     const isAssistant = step.type === "PLANNER_RESPONSE";
@@ -209,8 +266,28 @@ export function extractIncrementalTurns(
     if (!isUser && !isAssistant) {
       lastStep = index;
       if (includeTools && step.type === "GENERIC" && openCalls.length > 0) {
-        const entry = summarizeToolCall(openCalls.shift(), step);
-        if (entry) toolEntries.push(entry);
+        recordToolEntry(summarizeToolCall(openCalls.shift(), step), index);
+      } else if (includeTools && step.type === "SYSTEM_MESSAGE" && step.source === "SYSTEM") {
+        const completion = parseBackgroundTaskResult(step.content);
+        if (completion) {
+          const tracked = bgTasks.get(completion.taskId);
+          const command = tracked?.command || bgCommands.get(completion.taskId) || "";
+          const doneEntry = summarizeBackgroundTaskCompletion(completion, command);
+          if (doneEntry) {
+            if (!tracked && bgCommands.has(completion.taskId)) {
+              matchedPriorBgTask = true;
+              matchedPriorBgUser = bgOriginUsers.get(completion.taskId) || lastPriorUserContent;
+            }
+            if (tracked && !tracked.flushed && tracked.entry) {
+              tracked.entry.line = doneEntry.line;
+              tracked.entry.output = doneEntry.output;
+              tracked.entry.failed = doneEntry.failed;
+            } else {
+              if (toolStartStep === null) toolStartStep = index;
+              toolEntries.push(doneEntry);
+            }
+          }
+        }
       }
       continue;
     }
@@ -222,7 +299,7 @@ export function extractIncrementalTurns(
     lastStep = index;
     if (step.status && step.status !== "DONE") continue;
 
-    const content = isUser ? unwrapUserRequest(step.content) : stripInjectedMemory(step.content);
+    const content = isUser ? extractUserTurnText(step.content) : stripInjectedMemory(step.content);
     if (includeTools && (isUser || content)) flushTools();
     if (content) {
       turns.push({
@@ -241,27 +318,132 @@ export function extractIncrementalTurns(
     }
   }
   if (includeTools) flushTools();
-  return { turns, lastStep };
+  return { turns, lastStep, matchedPriorBgTask, matchedPriorBgUser };
 }
 
-function isMemoryWriteCall(call) {
+function parseJsonObjectLoose(raw) {
+  if (raw && typeof raw === "object") return raw;
+  if (typeof raw !== "string") return {};
+  try {
+    const first = JSON.parse(raw);
+    if (first && typeof first === "object") return first;
+    if (typeof first === "string") {
+      const second = JSON.parse(first);
+      if (second && typeof second === "object") return second;
+    }
+  } catch {
+    // ignore malformed JSON
+  }
+  return {};
+}
+
+function extractMemoryWriteCallInfo(call) {
   const name = String(call?.name || "").toLowerCase();
-  if (name === "memory_write" || name.endsWith("memory_write")) return true;
+  const args = parseJsonObjectLoose(call?.args || call?.arguments);
+  if (name === "memory_write" || name.endsWith("memory_write")) {
+    const scope = String(args.scope || "").trim().toLowerCase();
+    return { isWrite: true, scope, clearPending: Boolean(args.clearPending) };
+  }
   if (name === "call_mcp_tool") {
-    const args = call?.args || call?.arguments || {};
-    let parsedArgs = args;
-    if (typeof args === "string") {
-      try {
-        parsedArgs = JSON.parse(args);
-      } catch {
-        parsedArgs = {};
+    const serverName = String(args.ServerName || args.serverName || "").replace(/^"|"$/g, "").toLowerCase();
+    const toolName = String(args.ToolName || args.toolName || "").replace(/^"|"$/g, "").toLowerCase();
+    if (toolName === "memory_write" && (!serverName || serverName.includes("antigravity-mem"))) {
+      const inner = parseJsonObjectLoose(args.Arguments || args.arguments);
+      const scope = String(inner.scope || "").trim().toLowerCase();
+      return { isWrite: true, scope, clearPending: Boolean(inner.clearPending) };
+    }
+  }
+  return { isWrite: false, scope: "", clearPending: false };
+}
+
+/**
+ * Inspect successful `memory_write` MCP tool calls strictly after `afterStep`.
+ * Distinguishes project/topic writes from user-only writes, tracks direct (non-pending-drain) writes,
+ * and records the latest write step.
+ */
+export function analyzeMemoryWritesSince(jsonl, afterStep = -1) {
+  const steps = parseJsonlSteps(jsonl);
+  const scopes = new Set();
+  const directScopes = new Set();
+  let lastWriteStep = -1;
+  let lastProjectWriteStep = -1;
+  let lastDirectWriteStep = -1;
+  let lastDirectProjectWriteStep = -1;
+
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
+    const index = Number(step.step_index);
+    if (!Number.isInteger(index) || index <= afterStep) continue;
+    const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+    const writeCalls = [];
+    for (let c = 0; c < calls.length; c += 1) {
+      const info = extractMemoryWriteCallInfo(calls[c]);
+      if (info.isWrite) writeCalls.push({ callIdx: c, scope: info.scope, clearPending: info.clearPending });
+    }
+    if (writeCalls.length === 0) continue;
+
+    // Collect ONLY GENERIC tool-result steps following this PLANNER_RESPONSE so interleaved SYSTEM_MESSAGEs
+    // never shift positional callIdx matching.
+    const resultSteps = [];
+    for (let j = i + 1; j < steps.length; j += 1) {
+      const next = steps[j];
+      if (next.type === "PLANNER_RESPONSE" || next.type === "USER_INPUT") break;
+      if (next.type !== "GENERIC") continue;
+      resultSteps.push(next);
+    }
+
+    for (const { callIdx, scope: argScope, clearPending: argClearPending } of writeCalls) {
+      const resStep = resultSteps[callIdx] || (writeCalls.length === 1 && calls.length === 1 ? resultSteps[0] : null);
+      if (!resStep) continue;
+      const status = String(resStep.status || "DONE");
+      if (status !== "DONE") continue;
+      if (resStep.error) continue;
+      const body = String(resStep.content || "");
+      if (/Encountered error|"isError"\s*:\s*true|(?:^|\n)Error:\s/i.test(body)) continue;
+
+      let resolvedScope = argScope;
+      if (!resolvedScope) {
+        const scopeMatch = body.match(/"scope"\s*:\s*"(user|project|topic)"/i);
+        resolvedScope = scopeMatch ? scopeMatch[1].toLowerCase() : "project";
+      }
+      const isPendingDrain = argClearPending || /"clearedPending"\s*:\s*true/i.test(body);
+      scopes.add(resolvedScope);
+      const resIndex = Number(resStep.step_index);
+      const writeStep = Number.isInteger(resIndex) ? resIndex : index;
+      lastWriteStep = Math.max(lastWriteStep, writeStep);
+      if (resolvedScope === "project" || resolvedScope === "topic") {
+        lastProjectWriteStep = Math.max(lastProjectWriteStep, writeStep);
+      }
+      if (!isPendingDrain) {
+        directScopes.add(resolvedScope);
+        lastDirectWriteStep = Math.max(lastDirectWriteStep, writeStep);
+        if (resolvedScope === "project" || resolvedScope === "topic") {
+          lastDirectProjectWriteStep = Math.max(lastDirectProjectWriteStep, writeStep);
+        }
       }
     }
-    const serverName = String(parsedArgs.ServerName || parsedArgs.serverName || "").replace(/^"|"$/g, "").toLowerCase();
-    const toolName = String(parsedArgs.ToolName || parsedArgs.toolName || "").replace(/^"|"$/g, "").toLowerCase();
-    if (toolName === "memory_write" && (!serverName || serverName.includes("antigravity-mem"))) return true;
   }
-  return false;
+
+  const scopeList = [...scopes];
+  const wroteAny = scopeList.length > 0;
+  const wroteProjectOrTopic = scopeList.some((s) => s === "project" || s === "topic");
+  const wroteUserOnly = wroteAny && !wroteProjectOrTopic;
+  const wroteDirectAny = directScopes.size > 0;
+  const wroteDirectProjectOrTopic = directScopes.has("project") || directScopes.has("topic");
+  const wroteDirectUserOnly = wroteDirectAny && !wroteDirectProjectOrTopic;
+  return {
+    wroteAny,
+    wroteProjectOrTopic,
+    wroteUserOnly,
+    wroteDirectAny,
+    wroteDirectProjectOrTopic,
+    wroteDirectUserOnly,
+    scopes: scopeList,
+    lastWriteStep,
+    lastProjectWriteStep,
+    lastDirectWriteStep,
+    lastDirectProjectWriteStep,
+  };
 }
 
 /**
@@ -269,39 +451,7 @@ function isMemoryWriteCall(call) {
  * in this conversation's transcript.
  */
 export function hasMemoryWriteToolCallSince(jsonl, afterStep = -1) {
-  const steps = parseJsonlSteps(jsonl);
-  for (let i = 0; i < steps.length; i += 1) {
-    const step = steps[i];
-    const index = Number(step.step_index);
-    if (!Number.isInteger(index) || index <= afterStep) continue;
-    const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
-    const writeCallIndices = [];
-    for (let c = 0; c < calls.length; c += 1) {
-      if (isMemoryWriteCall(calls[c])) writeCallIndices.push(c);
-    }
-    if (writeCallIndices.length === 0) continue;
-
-    // Collect immediate tool-result steps following this PLANNER_RESPONSE (before the next PLANNER_RESPONSE/USER_INPUT).
-    const resultSteps = [];
-    for (let j = i + 1; j < steps.length; j += 1) {
-      const next = steps[j];
-      if (next.type === "PLANNER_RESPONSE" || next.type === "USER_INPUT") break;
-      resultSteps.push(next);
-    }
-
-    // If result steps exist, require the corresponding result step to be DONE with no error payload.
-    for (const callIdx of writeCallIndices) {
-      const resStep = resultSteps[callIdx] || resultSteps[0];
-      if (!resStep) continue;
-      const status = String(resStep.status || "DONE");
-      if (status !== "DONE") continue;
-      if (resStep.error) continue;
-      const body = String(resStep.content || "");
-      if (/Encountered error|"isError"\s*:\s*true|(?:^|\n)Error:\s/i.test(body)) continue;
-      return true;
-    }
-  }
-  return false;
+  return analyzeMemoryWritesSince(jsonl, afterStep).wroteAny;
 }
 
 /**

@@ -5,8 +5,9 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { buildDreamPrompt, formatTurnsWithCount, parseJsonResponse } from "../src/prompts.mjs";
-import { redactSecrets, stripInjectedMemory, unwrapUserRequest } from "../src/redact.mjs";
+import { extractUserTurnText, redactSecrets, stripInjectedMemory, unwrapUserRequest } from "../src/redact.mjs";
 import {
+  analyzeMemoryWritesSince,
   extractIncrementalTurns,
   hasMemoryWriteToolCallSince,
   latestCheckpointStep,
@@ -93,6 +94,55 @@ test("hasMemoryWriteToolCallSince requires a successful tool result and ignores 
     });
   assert.equal(hasMemoryWriteToolCallSince(succeeded, -1), true);
   assert.equal(hasMemoryWriteToolCallSince(succeeded, 1), false);
+
+  // Interleaved SYSTEM_MESSAGE between PLANNER_RESPONSE and GENERIC does not misalign positional callIdx,
+  // and analyzeMemoryWritesSince distinguishes user-only vs project/topic writes.
+  const interleavedUserWrite =
+    step(0, { source: "USER_EXPLICIT", type: "USER_INPUT", content: "记住偏好" }) +
+    step(1, {
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      tool_calls: [
+        { name: "update_focus", args: { focus: "saving" } },
+        {
+          name: "call_mcp_tool",
+          args: {
+            ServerName: '"antigravity-mem_memory"',
+            ToolName: '"memory_write"',
+            Arguments: JSON.stringify({ scope: "user", content: "Prefer concise replies." }),
+          },
+        },
+      ],
+    }) +
+    step(2, { source: "SYSTEM", type: "SYSTEM_MESSAGE", content: "[Message] unrelated background notice" }) +
+    step(3, { source: "MODEL", type: "GENERIC", status: "DONE", content: "OK" }) +
+    step(4, { source: "MODEL", type: "GENERIC", status: "DONE", content: '{"ok": true, "scope": "user"}' });
+
+  const analyzed = analyzeMemoryWritesSince(interleavedUserWrite, -1);
+  assert.equal(analyzed.wroteAny, true);
+  assert.equal(analyzed.wroteUserOnly, true);
+  assert.equal(analyzed.wroteProjectOrTopic, false);
+  assert.equal(analyzed.lastWriteStep, 4);
+  assert.equal(analyzed.lastProjectWriteStep, -1);
+
+  // When a topic write is followed by a later user write, lastProjectWriteStep stays on the topic write!
+  const topicThenUser =
+    step(1, {
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "memory_write", args: { scope: "topic", topic: "a.md", content: "x" } }],
+    }) +
+    step(2, { source: "MODEL", type: "GENERIC", status: "DONE", content: '{"ok": true, "scope": "topic"}' }) +
+    step(5, {
+      source: "MODEL",
+      type: "PLANNER_RESPONSE",
+      tool_calls: [{ name: "memory_write", args: { scope: "user", content: "y" } }],
+    }) +
+    step(6, { source: "MODEL", type: "GENERIC", status: "DONE", content: '{"ok": true, "scope": "user"}' });
+  const both = analyzeMemoryWritesSince(topicThenUser, -1);
+  assert.equal(both.wroteProjectOrTopic, true);
+  assert.equal(both.lastProjectWriteStep, 2);
+  assert.equal(both.lastWriteStep, 6);
 });
 
 test("readOpeningUserPromptSync extracts user prompt or subagent [Message] while ignoring SYSTEM_SDK injections", () => {
@@ -183,6 +233,27 @@ test("redactSecrets scrubs API keys, tokens, quoted JSON credentials, private bl
 
   assert.equal(stripInjectedMemory('before <antigravity-mem project="x">secret</antigravity-mem> after'), "before  after");
   assert.equal(unwrapUserRequest("<USER_REQUEST>\nhello\n</USER_REQUEST>\n<ADDITIONAL_METADATA>z</ADDITIONAL_METADATA>"), "hello");
+  assert.equal(
+    unwrapUserRequest(
+      "Comments on artifact URI: file:///Users/dev/.gemini/antigravity/brain/abc/plan.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>time</ADDITIONAL_METADATA>",
+    ),
+    "",
+  );
+  // While recall unwraps bare approval to "", extraction preserves a clean confirmation line without local path/UUID.
+  assert.equal(
+    extractUserTurnText(
+      "Comments on artifact URI: file:///Users/dev/.gemini/antigravity/brain/abc/plan.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>",
+    ),
+    "User approved artifact: plan.md",
+  );
+  assert.equal(
+    unwrapUserRequest("Comments on artifact URI: file:///tmp/a.md\n<USER_REQUEST>\n请按方案二执行\n</USER_REQUEST>"),
+    "请按方案二执行",
+  );
+  assert.equal(
+    unwrapUserRequest("plain ask\n<ADDITIONAL_METADATA>x</ADDITIONAL_METADATA>\n<USER_SETTINGS_CHANGE>y</USER_SETTINGS_CHANGE>"),
+    "plain ask",
+  );
 });
 
 test("parseJsonResponse validates schema strictly and formatTurnsWithCount / buildDreamPrompt enforce budgets", () => {

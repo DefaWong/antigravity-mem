@@ -1,5 +1,9 @@
 const INJECTED_MEMORY_BLOCK = /<antigravity-mem\b[^>]*>[\s\S]*?<\/antigravity-mem>/g;
-const USER_REQUEST_ENVELOPE = /^<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/;
+const USER_REQUEST_ENVELOPE = /(?:^|\n)<USER_REQUEST>\s*([\s\S]*?)\s*<\/USER_REQUEST>/;
+const ARTIFACT_APPROVAL_RE = /The user has approved this document\./i;
+const ARTIFACT_URI_NAME_RE = /Comments on artifact URI:\s*\S*\/([^/\s\n]+)/i;
+const ADDITIONAL_METADATA_BLOCK = /<ADDITIONAL_METADATA\b[^>]*>[\s\S]*?<\/ADDITIONAL_METADATA>/gi;
+const USER_SETTINGS_CHANGE_BLOCK = /<USER_SETTINGS_CHANGE\b[^>]*>[\s\S]*?<\/USER_SETTINGS_CHANGE>/gi;
 const PRIVATE_BLOCK = /<private>[\s\S]*?<\/private>/gi;
 
 const STANDALONE_SECRET_PATTERNS = [
@@ -34,11 +38,31 @@ export function stripInjectedMemory(text) {
   return String(text || "").replace(INJECTED_MEMORY_BLOCK, "").trim();
 }
 
-/** Unwrap Antigravity's leading <USER_REQUEST>...</USER_REQUEST> wrapper. */
+/** Unwrap Antigravity's <USER_REQUEST>...</USER_REQUEST> wrapper and strip system metadata blocks (for recall/guard). */
 export function unwrapUserRequest(text) {
   const raw = String(text || "");
   const match = raw.match(USER_REQUEST_ENVELOPE);
-  return stripInjectedMemory(match ? match[1] : raw);
+  if (match) return stripInjectedMemory(match[1]);
+  const cleaned = raw
+    .replace(ADDITIONAL_METADATA_BLOCK, "")
+    .replace(USER_SETTINGS_CHANGE_BLOCK, "");
+  return stripInjectedMemory(cleaned);
+}
+
+/**
+ * Extract user turn text for memory extraction: preserves explicit artifact approval confirmations
+ * (without leaking local paths or conversation UUIDs) even when `<USER_REQUEST>` is empty.
+ */
+export function extractUserTurnText(text) {
+  const unwrapped = unwrapUserRequest(text);
+  if (unwrapped) return unwrapped;
+  const raw = String(text || "");
+  if (ARTIFACT_APPROVAL_RE.test(raw)) {
+    const uriMatch = raw.match(ARTIFACT_URI_NAME_RE);
+    const name = uriMatch?.[1] ? uriMatch[1].replace(/[^\w.-]/g, "").slice(0, 120) : "";
+    return name ? `User approved artifact: ${name}` : "User approved the proposed document.";
+  }
+  return "";
 }
 
 /** Redact credentials, tokens, private keys, and <private>...</private> blocks. */

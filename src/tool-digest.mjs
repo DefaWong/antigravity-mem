@@ -37,6 +37,12 @@ const ANSI_ESCAPE = /\u001b\[[0-9;?]*[ -/]*[@-~]/g;
 const COMMAND_MAX_CHARS = 400;
 const OUTPUT_OK_CHARS = 280;
 const OUTPUT_FAIL_CHARS = 700;
+const BG_TASK_MARKER = "Tool is running as a background task with task id:";
+const BG_TASK_ID_RE = /^Tool is running as a background task with task id:\s*(\S+)/i;
+const BG_TASK_FINISHED_RE = /Task id\s+"([^"]+)"\s+finished with result:\s*([\s\S]*)$/;
+const TRAILING_SYSTEM_CLOSE_RE = /\s*<\/SYSTEM_MESSAGE>\s*$/i;
+const TRUNCATION_PREVIEW_RE =
+  /^The tool's output was truncated[^\n]*\n+(?:Here is a preview[^\n]*:\n)?/i;
 
 function oneLine(text, maxChars) {
   const flat = String(text || "").replace(/\s+/g, " ").trim();
@@ -60,6 +66,89 @@ export function cleanToolResult(content) {
   let start = 0;
   while (start < lines.length && RESULT_HEADER_LINE.test(lines[start])) start += 1;
   return lines.slice(start).join("\n").trim();
+}
+
+/**
+ * Fast, O(1) check for a background-task launch result header without scanning or redacting large stdout.
+ */
+export function extractBackgroundTaskLaunchFast(call, resultStep) {
+  if (call?.name !== "run_command") return null;
+  const raw = typeof resultStep?.content === "string" ? resultStep.content : "";
+  if (!raw.includes(BG_TASK_MARKER)) return null;
+  const head = cleanToolResult(raw.slice(0, 512));
+  const match = head.match(BG_TASK_ID_RE);
+  if (!match) return null;
+  const args = parseArgs(call);
+  const command = oneLine(redactSecrets(args.CommandLine), COMMAND_MAX_CHARS);
+  if (!command) return null;
+  return { taskId: match[1], command };
+}
+
+/** Parse exit code, failure flag, state label, and excerpted output from a cleaned & redacted command body. */
+export function parseCommandResultBody(redactedBody, { errored = false, hasResult = true } = {}) {
+  const body = String(redactedBody || "").replace(TRUNCATION_PREVIEW_RE, "").trim();
+  const exitMatch = body.match(/Command exited with code (-?\d+)\./);
+  const exitCode = exitMatch ? Number(exitMatch[1]) : null;
+  const outIdx = body.indexOf("Command output:");
+  const rawOutput = outIdx >= 0 ? body.slice(outIdx + "Command output:".length) : "";
+  // Only recognize a background launch from the tool result's own header (never from command stdout).
+  const bgMatch = exitCode === null && outIdx < 0 ? body.match(BG_TASK_ID_RE) : null;
+  const taskId = bgMatch ? bgMatch[1] : "";
+  const failed = errored || (exitCode !== null && exitCode !== 0);
+
+  let state = "";
+  if (exitCode !== null) state = `exit ${exitCode}`;
+  else if (taskId) state = "running in background";
+  else if (errored) state = "error";
+  else if (!hasResult) state = "no result";
+
+  let output = "";
+  if (exitCode !== null) {
+    output = headTail(rawOutput, failed ? OUTPUT_FAIL_CHARS : OUTPUT_OK_CHARS);
+  } else if (errored) {
+    output = headTail(body, OUTPUT_FAIL_CHARS);
+  } else if (hasResult && !taskId && body) {
+    output = headTail(body, OUTPUT_OK_CHARS);
+  }
+
+  return { exitCode, failed, state, output, taskId };
+}
+
+/**
+ * Parse a `SYSTEM_MESSAGE` reporting background task completion (`Task id "..." finished with result:`).
+ * Strips ONLY the outer trailing `</SYSTEM_MESSAGE>` and redacts the complete body before parsing so a
+ * literal `</SYSTEM_MESSAGE>` inside command output can never split a `<private>` block.
+ */
+export function parseBackgroundTaskResult(systemMessageContent) {
+  const raw = String(systemMessageContent || "");
+  const match = raw.match(BG_TASK_FINISHED_RE);
+  if (!match) return null;
+  const taskId = match[1].trim();
+  const unwrapped = match[2].replace(TRAILING_SYSTEM_CLOSE_RE, "");
+  const body = redactSecrets(cleanToolResult(unwrapped));
+  const errored = /^Error\b|timed out|killed|cancelled/i.test(body);
+  const parsed = parseCommandResultBody(body, { errored, hasResult: true });
+  return {
+    taskId,
+    exitCode: parsed.exitCode,
+    failed: parsed.failed,
+    state: parsed.state || "finished",
+    output: parsed.output,
+  };
+}
+
+/** Build a command digest entry for a completed background task. */
+export function summarizeBackgroundTaskCompletion(completion, command = "") {
+  if (!completion?.taskId) return null;
+  const label = command ? `$ ${command}` : `$ [background ${completion.taskId.split("/").pop()}]`;
+  return {
+    kind: "command",
+    command: command || "",
+    taskId: completion.taskId,
+    line: `${label}  → ${completion.state}`,
+    output: completion.output || "",
+    failed: Boolean(completion.failed),
+  };
 }
 
 function parseArgs(call) {
@@ -101,18 +190,15 @@ export function summarizeToolCall(call, resultStep = null) {
   if (name === "run_command") {
     const command = oneLine(redactSecrets(args.CommandLine), COMMAND_MAX_CHARS);
     if (!command) return null;
-    const exitMatch = body.match(/Command exited with code (-?\d+)\./);
-    const exitCode = exitMatch ? Number(exitMatch[1]) : null;
-    const outIdx = body.indexOf("Command output:");
-    const rawOutput = outIdx >= 0 ? body.slice(outIdx + "Command output:".length) : "";
-    const failed = errored || (exitCode !== null && exitCode !== 0);
-    let state = "";
-    if (exitCode !== null) state = `exit ${exitCode}`;
-    else if (/^Tool is running as a background task/.test(body)) state = "running in background";
-    else if (errored) state = "error";
-    else if (!resultStep) state = "no result";
-    const output = exitCode !== null ? headTail(rawOutput, failed ? OUTPUT_FAIL_CHARS : OUTPUT_OK_CHARS) : errored ? headTail(body, OUTPUT_FAIL_CHARS) : "";
-    return { kind: "command", line: `$ ${command}${state ? `  → ${state}` : ""}`, output, failed };
+    const parsed = parseCommandResultBody(body, { errored, hasResult: Boolean(resultStep) });
+    return {
+      kind: "command",
+      command,
+      ...(parsed.taskId ? { taskId: parsed.taskId } : {}),
+      line: `$ ${command}${parsed.state ? `  → ${parsed.state}` : ""}`,
+      output: parsed.output,
+      failed: parsed.failed,
+    };
   }
 
   if (FILE_TOOLS.has(name)) {

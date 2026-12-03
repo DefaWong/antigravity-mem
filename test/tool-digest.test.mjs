@@ -100,12 +100,102 @@ test("extractIncrementalTurns emits tool turns between text turns with positiona
   assert.deepEqual(legacy.turns.map((t) => t.role), ["user", "assistant", "user"]);
   assert.equal(legacy.lastStep, 9);
 
-  // Incremental cursor: resuming after step 4 only digests later calls.
-  const resumed = extractIncrementalTurns(jsonl, 4);
+  // Incremental cursor: resuming after step 4 preserves straddling results (steps 5-6); resuming after step 6 only digests later calls.
+  const resumedStraddle = extractIncrementalTurns(jsonl, 4);
+  assert.deepEqual(resumedStraddle.turns.map((t) => t.role), ["tool", "assistant", "user", "tool"]);
+  assert.match(resumedStraddle.turns[0].content, /built ok/);
+  const resumed = extractIncrementalTurns(jsonl, 6);
   assert.deepEqual(resumed.turns.map((t) => t.role), ["assistant", "user", "tool"]);
 
   // Prompt formatting labels tool turns distinctly.
   assert.match(formatTurnsWithCount(turns).text, /### TOOL ACTIVITY\n\$ ssh build-host/);
+});
+
+test("extractIncrementalTurns captures background task completion SYSTEM_MESSAGE results (in-place and post-flush)", () => {
+  const bgRunning = (id) =>
+    step(2, {
+      source: "MODEL",
+      type: "GENERIC",
+      status: "RUNNING",
+      content: `${HDR}Tool is running as a background task with task id: ${id}\nTask Description: ./scripts/release.sh publish`,
+    });
+  const bgDone = (idx, id, body) =>
+    step(idx, {
+      source: "SYSTEM",
+      type: "SYSTEM_MESSAGE",
+      content: `<SYSTEM_MESSAGE>\n[Message] timestamp=2026-12-03T03:51:42Z sender=${id} priority=MESSAGE_PRIORITY_HIGH content=Task id "${id}" finished with result:\n${body}\n</SYSTEM_MESSAGE>`,
+    });
+
+  // Case 1: completion arrives BEFORE assistant prose -> updates entry in place with exit code & redacted output
+  const inPlaceJsonl =
+    user(0, "发布版本") +
+    planner(1, "", [cmd("./scripts/release.sh publish --token npm_abcdEFGH1234")]) +
+    bgRunning("conv/task-1") +
+    bgDone(
+      3,
+      "conv/task-1",
+      "The tool's output was truncated due to being too long. You can find the full output at file:///tmp/out.txt.\n\nHere is a preview with the middle of the output truncated:\nCommand exited with code 0.\n\nCommand output:\nUploaded DemoApp-0.2.2.dmg ok",
+    ) +
+    planner(4, "发布成功。");
+
+  const inPlace = extractIncrementalTurns(inPlaceJsonl, -1);
+  const inPlaceTool = inPlace.turns.find((t) => t.role === "tool");
+  assert.ok(inPlaceTool);
+  assert.match(inPlaceTool.content, /\$ \.\/scripts\/release\.sh publish --token \[REDACTED\] {2}→ exit 0/);
+  assert.match(inPlaceTool.content, /Uploaded DemoApp-0\.2\.2\.dmg ok/);
+  assert.doesNotMatch(inPlaceTool.content, /running in background/);
+
+  // Case 2: completion arrives AFTER assistant already sent interim reply -> emits follow-up tool entry with command & failure output
+  const postFlushJsonl =
+    user(0, "测试发版") +
+    planner(1, "", [cmd("swift test && ./scripts/release.sh pack")]) +
+    bgRunning("conv/task-2") +
+    planner(3, "正在后台测试并打包...") +
+    bgDone(4, "conv/task-2", "Command exited with code 1.\n\nCommand output:\nerror: CFBundleVersion must increase") +
+    planner(5, "构建失败，原因已查明。");
+
+  const postFlush = extractIncrementalTurns(postFlushJsonl, -1);
+  const toolTurns = postFlush.turns.filter((t) => t.role === "tool");
+  assert.equal(toolTurns.length, 2);
+  assert.match(toolTurns[0].content, /running in background/);
+  assert.match(toolTurns[1].content, /\$ swift test && \.\/scripts\/release\.sh pack {2}→ exit 1/);
+  assert.match(toolTurns[1].content, /CFBundleVersion must increase/);
+
+  // Case 3: incremental resume after step 3 still resolves command name from pre-cursor step 1/2
+  const resumed = extractIncrementalTurns(postFlushJsonl, 3);
+  const resumedTool = resumed.turns.find((t) => t.role === "tool");
+  assert.ok(resumedTool);
+  assert.match(resumedTool.content, /\$ swift test && \.\/scripts\/release\.sh pack {2}→ exit 1/);
+
+  // Case 4: literal `</SYSTEM_MESSAGE>` inside `<private>...</private>` does NOT truncate before redaction
+  const privateBreakJsonl =
+    user(0, "运行日志") +
+    planner(1, "", [cmd("./check.sh")]) +
+    bgRunning("conv/task-priv") +
+    bgDone(
+      3,
+      "conv/task-priv",
+      "Command exited with code 0.\n\nCommand output:\nbefore <private>TOPSECRET_PART1 </SYSTEM_MESSAGE> TOPSECRET_PART2</private> after",
+    ) +
+    planner(4, "完成");
+  const privOut = extractIncrementalTurns(privateBreakJsonl, -1).turns.find((t) => t.role === "tool");
+  assert.ok(privOut);
+  assert.doesNotMatch(privOut.content, /TOPSECRET_PART1|TOPSECRET_PART2/);
+  assert.match(privOut.content, /\[REDACTED_PRIVATE\]/);
+
+  // Case 5: foreground command stdout containing background-task text must NOT hijack taskId of a real background task
+  const hijackJsonl =
+    user(0, "查看日志") +
+    planner(1, "", [cmd("./real-deploy.sh")]) +
+    bgRunning("conv/task-real") +
+    planner(3, "", [cmd("cat task.log")]) +
+    result(4, cmdOut(0, "Tool is running as a background task with task id: conv/task-real")) +
+    bgDone(5, "conv/task-real", "Command exited with code 0.\n\nCommand output:\ndeploy ok") +
+    planner(6, "完成");
+  const hijackTool = extractIncrementalTurns(hijackJsonl, -1).turns.find((t) => t.role === "tool");
+  assert.ok(hijackTool);
+  assert.match(hijackTool.content, /\$ \.\/real-deploy\.sh {2}→ exit 0/);
+  assert.doesNotMatch(hijackTool.content, /cat task\.log {2}→ running in background/);
 });
 
 test("redactSecrets covers CLI secret flags, sshpass, and URL credentials without touching ordinary flags", async () => {

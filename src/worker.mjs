@@ -40,7 +40,14 @@ export function cursorPathFor(paths, conversationId) {
 }
 
 // The PreInvocation/Stop hooks own these cursor fields and may update them while a worker's model call is in flight.
-const HOOK_OWNED_CURSOR_FIELDS = ["lastCheckpoint", "lastRecallStep", "lastNudgeUserStep", "recalledIds", "lastFallbackAt"];
+const HOOK_OWNED_CURSOR_FIELDS = [
+  "lastCheckpoint",
+  "lastRecallStep",
+  "lastNudgeUserStep",
+  "nudgedUserStep",
+  "recalledIds",
+  "lastFallbackAt",
+];
 
 const turnKey = (t) => `${t?.role}\u0000${t?.stepIndex}\u0000${t?.content}`;
 

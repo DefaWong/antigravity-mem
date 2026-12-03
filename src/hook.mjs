@@ -357,6 +357,7 @@ export async function handleHookEvent(
         if (!writes.wroteDirectAny) {
           const nudgeBlock = buildInTurnNudgeBlock(project);
           if (nudgeBlock) {
+            cursor = { ...cursor, nudgedUserStep: activeUserStep };
             blocks.push(nudgeBlock);
             await logger.info("in_turn_nudge", {
               projectKey: project.key,
@@ -566,6 +567,37 @@ export async function handleHookEvent(
           gate = { run: true, reason: "smart_batch_turns" };
         }
       }
+    }
+
+    // The in-turn nudge already asked the main model, with the whole turn in context, whether this deep turn held
+    // anything durable. Queueing the same turn only repeats that question on the next user turn with a truncated
+    // excerpt, so a turn whose sole trigger is its depth is dropped here (explicit "remember" requests, batch and
+    // idle triggers still queue as usual; earlier accumulated turns stay pending).
+    const nudgedThisTurn =
+      !headlessBackend && Number.isInteger(cursor.nudgedUserStep) && cursor.nudgedUserStep > prevLastStep;
+    if (gate.run && gate.reason === "deep_work_turn" && nudgedThisTurn) {
+      await atomicWriteJson(
+        cursorFile,
+        {
+          ...cursor,
+          projectKey: project.key,
+          lastStep,
+          lastStopAt: now,
+          pendingStepDelta: existingPending.length > 0 ? Number(cursor.pendingStepDelta || 0) : 0,
+          pendingTurns: existingPending,
+          updatedAt: now,
+        },
+        { dataDir: paths.dataDir },
+      );
+      await logger.info("stop_skipped_after_nudge", {
+        projectKey: project.key,
+        conversationId: input.conversationId,
+        userStep: cursor.nudgedUserStep,
+        stepDelta: effectiveStepDelta,
+        droppedTurns: stampedNew.length,
+        pendingCount: existingPending.length,
+      });
+      return {};
     }
 
     if (!gate.run) {

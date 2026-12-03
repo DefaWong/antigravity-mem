@@ -1265,6 +1265,54 @@ test("v0.4.1 desktop-inline mode: zero-interruption Stop, atomic inline-sync Pre
       { env, detectBackend: () => null },
     );
     assert.doesNotMatch(skippedNudge.injectSteps?.[0]?.systemMessage?.systemMessage || "", /kind="nudge"/);
+
+    // 7. A deep turn that was already nudged in-turn is not queued again just for being deep (the main model has
+    //    answered that question with full context); the same turn without a nudge, or with an explicit "remember"
+    //    request, still queues.
+    const deepTurn = (ask) => {
+      let text = step(0, { source: "USER_EXPLICIT", type: "USER_INPUT", content: `<USER_REQUEST>\n${ask}\n</USER_REQUEST>` });
+      for (let i = 1; i <= 11; i += 2) {
+        text +=
+          step(i, { source: "MODEL", type: "PLANNER_RESPONSE", tool_calls: [{ name: "run_command", args: { CommandLine: `make stage-${i}` } }] }) +
+          step(i + 1, { source: "MODEL", type: "GENERIC", content: "Command exited with code 0.\n\nCommand output:\nok" });
+      }
+      const midTurn = text;
+      const finished = text + step(13, { source: "MODEL", type: "PLANNER_RESPONSE", content: "All six build stages passed and the artefact was uploaded to the staging bucket." });
+      return { midTurn, finished };
+    };
+    const runDeepTurn = async (conversationId, ask, { nudge }) => {
+      const file = join(root, `${conversationId}.jsonl`);
+      const turn = deepTurn(ask);
+      if (nudge) {
+        writeFileSync(file, turn.midTurn);
+        const pre = await handleHookEvent(
+          "pre-invocation",
+          { conversationId, cwd: repoDir, invocationNum: 8, transcriptPath: file },
+          { env, detectBackend: () => null },
+        );
+        assert.match(pre.injectSteps?.[0]?.systemMessage?.systemMessage || "", /kind="nudge"/);
+      }
+      writeFileSync(file, turn.finished);
+      const before = listPendingBatchesSync(paths, project.key).length;
+      const out = await handleHookEvent(
+        "stop",
+        { conversationId, cwd: repoDir, transcriptPath: file, terminationReason: "NO_TOOL_CALL" },
+        { env, detectBackend: () => null },
+      );
+      assert.deepEqual(out, {});
+      return listPendingBatchesSync(paths, project.key).length - before;
+    };
+    const plainAsk = "Run the full staged build for the release branch and upload the artefact.";
+    assert.equal(await runDeepTurn("conv-nudged", plainAsk, { nudge: true }), 0, "nudged deep turn must not be queued again");
+    const nudgedCursor = readJsonSync(cursorPathFor(paths, "conv-nudged"), {});
+    assert.equal(nudgedCursor.lastStep, 13);
+    assert.deepEqual(nudgedCursor.pendingTurns, []);
+    assert.equal(await runDeepTurn("conv-not-nudged", plainAsk, { nudge: false }), 1, "un-nudged deep turn still queues");
+    assert.equal(
+      await runDeepTurn("conv-nudged-remember", `记住：${plainAsk}`, { nudge: true }),
+      1,
+      "an explicit remember request queues even when the turn was nudged",
+    );
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

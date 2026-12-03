@@ -42,11 +42,28 @@ export function cursorPathFor(paths, conversationId) {
 // The PreInvocation/Stop hooks own these cursor fields and may update them while a worker's model call is in flight.
 const HOOK_OWNED_CURSOR_FIELDS = ["lastCheckpoint", "lastRecallStep", "lastNudgeUserStep", "recalledIds", "lastFallbackAt"];
 
-async function writeCursor(paths, cursorFile, data) {
+const turnKey = (t) => `${t?.role}\u0000${t?.stepIndex}\u0000${t?.content}`;
+
+/**
+ * Write a worker's view of the cursor without rolling back what a Stop hook did while the model call was in flight.
+ * `known` holds the key of every pending turn this worker has seen or written; any other turn found on disk was
+ * appended by a later Stop (its own turns, or ones swept from other conversations) and is kept, together with the
+ * later `lastStep`.
+ */
+async function writeCursor(paths, cursorFile, data, known = null) {
   const onDisk = readJsonSync(cursorFile, null) || {};
   const merged = { ...data };
   for (const field of HOOK_OWNED_CURSOR_FIELDS) {
     if (onDisk[field] !== undefined) merged[field] = onDisk[field];
+  }
+  if (known) {
+    const later = (Array.isArray(onDisk.pendingTurns) ? onDisk.pendingTurns : []).filter((t) => !known.has(turnKey(t)));
+    if (later.length > 0) {
+      merged.pendingTurns = [...(Array.isArray(data.pendingTurns) ? data.pendingTurns : []), ...later];
+      merged.pendingStepDelta = Math.max(Number(data.pendingStepDelta || 0), Number(onDisk.pendingStepDelta || 0));
+    }
+    merged.lastStep = Math.max(Number(data.lastStep ?? -1), Number(onDisk.lastStep ?? -1));
+    for (const t of merged.pendingTurns || []) known.add(turnKey(t));
   }
   await atomicWriteJson(cursorFile, merged, { dataDir: paths.dataDir });
 }
@@ -361,6 +378,9 @@ export async function processStopJob(
     force = false,
     runModel = runExtractionModel,
     detectBackend = selectBackend,
+    // A worker queued behind another one waits for it to finish (one model call) instead of giving up after 3s,
+    // so a turn that ended while the previous extraction was still running is extracted right afterwards.
+    lockWaitMs = Number(config?.runnerTimeoutMs || 90_000) + 15_000,
   } = {},
 ) {
   const logger = createLogger(paths.logFile, "worker:extract", { debug: config.debug });
@@ -383,7 +403,7 @@ export async function processStopJob(
     return { status: "skipped", reason: "excluded_workspace" };
   }
 
-  const locked = await withLock(paths.locksDir, `worker-${project.key}`, async () => {
+  const runLocked = async () => {
     const cursorFile = cursorPathFor(paths, conversationId);
     const cursor = readJsonSync(cursorFile, {
       conversationId,
@@ -410,6 +430,9 @@ export async function processStopJob(
       capturedAt: now,
     }));
     const pendingTurns = [...(Array.isArray(cursor.pendingTurns) ? cursor.pendingTurns : []), ...stampedNew];
+    // Every pending turn this run knows about; anything else that shows up on disk came from a later Stop hook.
+    const known = new Set(pendingTurns.map(turnKey));
+    const saveCursor = (data) => writeCursor(paths, cursorFile, data, known);
 
     const updatedCursor = {
       ...cursor,
@@ -430,7 +453,7 @@ export async function processStopJob(
       now,
     });
     if (!gate.run) {
-      await writeCursor(paths, cursorFile, updatedCursor);
+      await saveCursor(updatedCursor);
       await logger.debug("extract_deferred", {
         projectKey: project.key,
         conversationId,
@@ -457,7 +480,7 @@ export async function processStopJob(
         { conversationId, turns: pendingTurns, trigger: "headless_fallback" },
         config,
       );
-      await writeCursor(paths, cursorFile, { ...updatedCursor, pendingTurns: [], pendingStepDelta: 0 });
+      await saveCursor({ ...updatedCursor, pendingTurns: [], pendingStepDelta: 0 });
       await logger.warn("extract_handed_off_to_inline", {
         projectKey: project.key,
         conversationId,
@@ -490,7 +513,7 @@ export async function processStopJob(
       const handedOff = await maybeHandoffToInline(err?.backend || "", errMessage);
       if (handedOff) return handedOff;
       // Preserve redacted pendingTurns and cursor progress so a later Stop retries cleanly.
-      await writeCursor(paths, cursorFile, updatedCursor);
+      await saveCursor(updatedCursor);
       await logger.error("extract_runner_failed", err, {
         projectKey: project.key,
         conversationId,
@@ -507,7 +530,7 @@ export async function processStopJob(
       await recordRunnerOutcome(paths, result.backend, { ok: false, error: `parse failed: ${errMessage}` });
       const handedOff = await maybeHandoffToInline(result.backend, errMessage);
       if (handedOff) return handedOff;
-      await writeCursor(paths, cursorFile, updatedCursor);
+      await saveCursor(updatedCursor);
       await logger.error("extract_parse_failed", err, { projectKey: project.key, conversationId });
       return { status: "parse_failed", error: errMessage };
     }
@@ -519,7 +542,7 @@ export async function processStopJob(
       applied = await applyMemoryPatch(paths, project, patch, { expectedMtimes: snapshot.fileMtimes });
       if (applied.conflicts.length > 0) {
         // An intervening edit modified a target memory file while the model ran; keep pendingTurns for retry.
-        await writeCursor(paths, cursorFile, updatedCursor);
+        await saveCursor(updatedCursor);
         await logger.warn("extract_conflict_retry_later", {
           projectKey: project.key,
           conversationId,
@@ -536,7 +559,7 @@ export async function processStopJob(
 
     // Clear only the turns that were actually included in the extraction prompt; retain any truncated tail.
     const remainingTurns = pendingTurns.slice(includedCount);
-    await writeCursor(paths, cursorFile, {
+    await saveCursor({
       ...updatedCursor,
       pendingTurns: remainingTurns,
       pendingStepDelta: remainingTurns.length > 0 ? effectiveStepDelta : 0,
@@ -572,7 +595,8 @@ export async function processStopJob(
       applied,
       shouldCheckDream: true,
     };
-  });
+  };
+  const locked = await withLock(paths.locksDir, `worker-${project.key}`, runLocked, { waitMs: lockWaitMs });
 
   if (!locked.acquired) {
     await logger.warn("extract_lock_busy", { projectKey: project.key, conversationId });

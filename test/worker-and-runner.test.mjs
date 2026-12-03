@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import {
+  appendFileSync,
   chmodSync,
   existsSync,
   mkdirSync,
@@ -16,6 +17,7 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { loadConfig } from "../src/config.mjs";
+import { handleHookEvent } from "../src/hook.mjs";
 import { INTERNAL_SENTINEL } from "../src/internal-guard.mjs";
 import { withLock } from "../src/lock.mjs";
 import { executeTool } from "../src/mcp-server.mjs";
@@ -764,6 +766,98 @@ exec sleep 30
     );
     assert.equal(dreamRan, true);
     assert.equal(dreamPayloadRes.status, "completed");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("a Stop that lands while a worker's model call is in flight is kept, queued behind it, and extracted next", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agy-worker-race-"));
+  try {
+    const dataDir = join(root, "data");
+    const repoDir = join(root, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    const env = { ANTIGRAVITY_MEM_DATA_DIR: dataDir };
+    const { config, paths } = loadConfig(env);
+    const project = resolveProject(repoDir);
+    const headless = () => "agy-cli";
+    const spawned = [];
+    const hookOptions = { env, detectBackend: headless, spawnWorker: (_paths, payload) => spawned.push(payload) };
+    const transcript = join(root, "transcript_full.jsonl");
+    const stopInput = { conversationId: "conv-race", cwd: repoDir, transcriptPath: transcript, terminationReason: "NO_TOOL_CALL" };
+    const noop = '{"noop": true, "reason": "nothing durable"}';
+
+    writeFileSync(
+      transcript,
+      step(0, { source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\n记住：打包用 make dist。\n</USER_REQUEST>" }) +
+        step(1, { source: "MODEL", type: "PLANNER_RESPONSE", content: "好的。" }),
+    );
+    await handleHookEvent("stop", stopInput, hookOptions);
+    assert.equal(spawned.length, 1);
+
+    // Worker 1 is parked inside its model call.
+    let releaseModel;
+    let modelEntered;
+    const entered = new Promise((resolve) => (modelEntered = resolve));
+    const parked = new Promise((resolve) => (releaseModel = resolve));
+    const worker1 = processStopJob(spawned[0], {
+      config,
+      paths,
+      env,
+      detectBackend: headless,
+      runModel: async () => {
+        modelEntered();
+        await parked;
+        return { backend: "mock", output: noop };
+      },
+    });
+    await entered;
+
+    // Meanwhile the user sends another request; its Stop also sweeps an abandoned conversation of this project.
+    mkdirSync(paths.cursorsDir, { recursive: true });
+    writeFileSync(
+      cursorPathFor(paths, "conv-abandoned"),
+      JSON.stringify({
+        conversationId: "conv-abandoned",
+        projectKey: project.key,
+        lastStep: 1,
+        updatedAt: Date.now() - 20 * 60_000,
+        pendingTurns: [{ role: "user", stepIndex: 0, content: "The staging box is reachable via ssh box-7." }],
+      }),
+    );
+    appendFileSync(
+      transcript,
+      step(2, { source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\n记住：发布前必须先跑 make verify。\n</USER_REQUEST>" }) +
+        step(3, { source: "MODEL", type: "PLANNER_RESPONSE", content: "记下了。" }),
+    );
+    await handleHookEvent("stop", stopInput, hookOptions);
+    assert.equal(spawned.length, 2);
+
+    // Worker 2 waits for worker 1 instead of giving up with lock_busy.
+    let worker2Prompt = "";
+    const worker2 = processStopJob(spawned[1], {
+      config,
+      paths,
+      env,
+      detectBackend: headless,
+      runModel: async ({ prompt }) => {
+        worker2Prompt = prompt;
+        return { backend: "mock", output: noop };
+      },
+    });
+
+    releaseModel();
+    assert.equal((await worker1).status, "completed");
+    const result2 = await worker2;
+    assert.equal(result2.status, "completed");
+    assert.equal(result2.trigger, "explicit_remember_intent");
+    assert.match(worker2Prompt, /make verify/, "the turn that ended during worker 1's model call must be extracted");
+    assert.match(worker2Prompt, /ssh box-7/, "turns swept from another conversation by the second Stop must survive");
+    assert.doesNotMatch(worker2Prompt, /make dist/, "turns worker 1 already extracted must not be extracted again");
+
+    const cursor = readJsonSync(cursorPathFor(paths, "conv-race"), {});
+    assert.equal(cursor.lastStep, 3, "worker 1 must not roll the cursor back to its own starting step");
+    assert.deepEqual(cursor.pendingTurns, []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -127,6 +127,63 @@ test("overlapping CJK bigrams of one word count as a single matched concept", ()
   }
 });
 
+test("4+ char CJK compound phrases and bilingual topic descriptions recall reliably, while artifact approvals do not", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agm-recall-cjk-phrase-"));
+  try {
+    writeFileSync(
+      join(dir, "release-and-upgrade.md"),
+      [
+        "---",
+        "description: DemoApp macOS 发版打包、Ed25519 签名、强制升级配置、海报宣传页与菜单栏检查更新交互 (release.sh, latest.json, --mandatory)",
+        "---",
+        "",
+        "## 发版构建与强制升级 (`macos/scripts/release.sh`)",
+        "- 打包签名：`./scripts/release.sh pack --version <X.Y.Z> --mandatory --min-supported <X.Y.Z>`",
+        "- 发布到 harbor：`./scripts/release.sh publish`",
+        "",
+        "## 菜单栏检查更新交互",
+        "- 无更新时弹出原生小窗「您正在运行最新版本。」；有新版本时直接打开设置窗口。",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "macos-ime-debugging.md"),
+      [
+        "---",
+        "description: macOS InputMethodKit TIS registration and Bundle ID migration pitfalls",
+        "---",
+        "",
+        "## Root Cause of IntlDataCache.le.kbdx",
+        "- User preference plist resets after bundle identifier migration.",
+      ].join("\n"),
+    );
+    const candidates = loadRecallCandidates(dir);
+    const pick = (q) => selectRelevantSections(q, candidates).selected.map((c) => c.file);
+
+    assert.ok(pick("打包最新版本升级").includes("release-and-upgrade.md"));
+    assert.ok(pick("菜单栏检查更新弹窗交互").includes("release-and-upgrade.md"));
+    assert.ok(pick("配置强制升级").includes("release-and-upgrade.md"));
+    assert.ok(pick("海报宣传页怎么改").includes("release-and-upgrade.md"));
+    assert.ok(pick("release.sh --mandatory").includes("release-and-upgrade.md"));
+
+    // Artifact approval messages with empty <USER_REQUEST> unwrap to "" and must never trigger false-positive recall.
+    const approvalStep = step(60, {
+      source: "USER_EXPLICIT",
+      type: "USER_INPUT",
+      content:
+        "Comments on artifact URI: file:///Users/dev/.gemini/antigravity/brain/conv-demo/design_plan.md\n\nThe user has approved this document.\n\n<USER_REQUEST>\n\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time\n</ADDITIONAL_METADATA>",
+    });
+    const latest = latestUserInputStep(approvalStep);
+    assert.equal(latest.content, "");
+    assert.deepEqual(selectRelevantSections(latest.content, candidates).selected, []);
+    // Repeated identical CJK bigrams (e.g. "哈哈哈哈" -> only "哈哈") must count as 1 concept, never trigger recall.
+    writeFileSync(join(dir, "laugh.md"), "## 聊天记录\n\n哈哈哈哈这里哈哈哈哈全是哈哈哈哈。\n");
+    const candsWithLaugh = loadRecallCandidates(dir);
+    assert.deepEqual(selectRelevantSections("哈哈哈哈", candsWithLaugh).selected, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("recall matches on a topic's frontmatter description and keeps frontmatter out of the recalled body", () => {
   const dir = mkdtempSync(join(tmpdir(), "agm-recall-desc-"));
   try {

@@ -107,10 +107,14 @@ export function tokenize(text) {
 }
 
 /**
- * Count distinct matched concepts: each Latin source word counts once; within a CJK run, a chain of
- * matched bigrams at consecutive positions (e.g. 客户+户端 from 客户端) counts once.
+ * Analyze distinct matched concepts:
+ * - Each Latin source word counts as 1 concept.
+ * - Within a CJK run, a 1- or 2-bigram chain (a 2- or 3-char word like `客户端`) counts as 1 concept so a
+ *   single generic Chinese word cannot trigger noise recall, whereas a longer consecutive match chain
+ *   (>=3 bigrams, i.e. >=4 consecutive CJK chars like `最新版本` or `检查更新`) spans multiple words and
+ *   counts as `Math.floor((chainLen + 1) / 2)` concepts.
  */
-function countMatchedConcepts(queryTokens, matchedTerms) {
+function analyzeMatchedConcepts(queryTokens, matchedTerms, termWeights) {
   const concepts = new Set();
   const cjkPositions = new Map();
   for (const tok of queryTokens) {
@@ -118,18 +122,39 @@ function countMatchedConcepts(queryTokens, matchedTerms) {
     if (tok.concept) {
       concepts.add(tok.concept);
     } else {
-      if (!cjkPositions.has(tok.run)) cjkPositions.set(tok.run, new Set());
-      cjkPositions.get(tok.run).add(tok.pos);
+      if (!cjkPositions.has(tok.run)) cjkPositions.set(tok.run, new Map());
+      cjkPositions.get(tok.run).set(tok.pos, tok.term);
     }
   }
   let count = concepts.size;
-  for (const positions of cjkPositions.values()) {
-    const sorted = [...positions].sort((a, b) => a - b);
-    sorted.forEach((p, i) => {
-      if (i === 0 || p !== sorted[i - 1] + 1) count += 1;
-    });
+  let hasSpecificCjkPhrase = false;
+  for (const posMap of cjkPositions.values()) {
+    const sorted = [...posMap.keys()].sort((a, b) => a - b);
+    let chainStart = 0;
+    for (let i = 0; i <= sorted.length; i += 1) {
+      const isBreak = i === sorted.length || (i > 0 && sorted[i] !== sorted[i - 1] + 1);
+      if (isBreak && i > chainStart) {
+        const chainLen = i - chainStart;
+        const uniqueTerms = new Set();
+        let wSum = 0;
+        for (let k = chainStart; k < i; k += 1) {
+          const term = posMap.get(sorted[k]);
+          if (!uniqueTerms.has(term)) {
+            uniqueTerms.add(term);
+            wSum += termWeights.get(term) || 0;
+          }
+        }
+        // Repeated identical bigrams (e.g. "哈哈哈哈" -> only "哈哈") must not inflate concept count.
+        const effectiveLen = Math.min(chainLen, uniqueTerms.size);
+        count += Math.floor((effectiveLen + 1) / 2);
+        if (effectiveLen >= 3 && wSum / uniqueTerms.size >= 0.65) {
+          hasSpecificCjkPhrase = true;
+        }
+        chainStart = i;
+      }
+    }
   }
-  return count;
+  return { concepts: count, hasSpecificCjkPhrase };
 }
 
 /**
@@ -284,8 +309,13 @@ export function scoreSections(query, candidates) {
       matched.push({ term: t, weight: w });
     }
     if (matched.length > 0) {
-      const concepts = countMatchedConcepts(queryTokens, new Set(matched.map((m) => m.term)));
-      ranked.push({ ...c, score, matched, concepts });
+      const termWeights = new Map(matched.map((m) => [m.term, m.weight]));
+      const { concepts, hasSpecificCjkPhrase } = analyzeMatchedConcepts(
+        queryTokens,
+        new Set(matched.map((m) => m.term)),
+        termWeights,
+      );
+      ranked.push({ ...c, score, matched, concepts, hasSpecificCjkPhrase });
     }
   });
   ranked.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
@@ -303,6 +333,7 @@ function boundQuery(query, maxChars) {
 
 function passesFloor(candidate, cfg) {
   if (candidate.concepts >= cfg.minMatchedTerms) return candidate.score >= cfg.minScore;
+  if (candidate.hasSpecificCjkPhrase && candidate.score >= cfg.minScore) return true;
   // A lone matched term must be a specific identifier that is rare in the corpus (e.g. `box01`, `remote_exec.py`).
   const specific = candidate.matched.some((m) => m.weight >= 0.75 && isSpecificToken(m.term));
   return specific && candidate.score >= cfg.minScore * 0.6;

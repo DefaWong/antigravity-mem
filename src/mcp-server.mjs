@@ -6,7 +6,7 @@
  * stdout is reserved strictly for newline-delimited JSON-RPC messages.
  */
 import { existsSync, realpathSync } from "node:fs";
-import { readFile, rm } from "node:fs/promises";
+import { readdir, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { createInterface } from "node:readline";
 import { fileURLToPath } from "node:url";
@@ -16,6 +16,7 @@ import { withLock } from "./lock.mjs";
 import { createLogger } from "./logger.mjs";
 import { isExcludedWorkspace, resolveProject } from "./project.mjs";
 import { redactSecrets } from "./redact.mjs";
+import { resolveExtractionDiagnostics } from "./runner/index.mjs";
 import {
   appendToMemoryBody,
   assertWithinDataDir,
@@ -25,12 +26,16 @@ import {
   createDreamSnapshot,
   getProjectPaths,
   isDreamDueSync,
+  isPendingHintDueSync,
   listPendingBatchesSync,
   markDreamCompleted,
+  migrateLegacyUserFile,
   readMemorySnapshot,
   readPendingExtractSync,
   rebuildTopicIndex,
   recordMcpWriteActivity,
+  resolvePendingClearArg,
+  resolveUserFileForReadSync,
   sanitizeTopicFilename,
   searchMemories,
 } from "./store.mjs";
@@ -88,7 +93,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "memory_search",
     description:
-      "Search across stored Markdown memory (user.md, project MEMORY.md, and topics/*.md) by keyword or phrase. Returns matching snippets with file paths and line numbers.",
+      "Search across stored Markdown memory (USER.md, project MEMORY.md, and topics/*.md) by keyword or phrase. Returns matching snippets with file paths and line numbers.",
     inputSchema: {
       type: "object",
       properties: {
@@ -115,18 +120,18 @@ export const TOOL_DEFINITIONS = [
   {
     name: "memory_write",
     description:
-      "Atomically write or append durable Markdown memory under ~/.antigravity-mem/ with automatic secret redaction. Prefer scope='topic': one focused subject per topic file plus a one-line `description`; the `## Topic Index` in MEMORY.md is regenerated from those descriptions automatically, so never edit it by hand. Use mode='append' to add to an existing file, and mode='write' only for a new file or a deliberate full replacement (preserve still-valid facts!). Set clearPending=true (with batchId when available) after finishing a background extraction.",
+      "Atomically write or append durable Markdown memory under ~/.antigravity-mem/ with automatic secret redaction. Prefer scope='topic': one focused subject per topic file plus a one-line `description` written in the user's primary language while preserving key English commands/identifiers for bilingual recall; the `## Topic Index` in MEMORY.md is regenerated from those descriptions automatically, so never edit it by hand. Use mode='append' to add to an existing file (and pass an updated `description` if the topic's coverage expands), and mode='write' only for a new file or a deliberate full replacement (preserve still-valid facts!). Set clearPending=true (with batchId when available) after finishing a background extraction.",
     inputSchema: {
       type: "object",
       properties: {
         scope: {
           type: "string",
           enum: ["user", "project", "topic"],
-          description: "'topic' writes topics/<topic> (default home for new knowledge), 'project' writes MEMORY.md (only short always-relevant facts; keep under 180 lines), 'user' writes cross-project user.md.",
+          description: "'topic' writes topics/<topic> (default home for new knowledge), 'project' writes MEMORY.md (only short always-relevant facts; keep under 180 lines), 'user' writes cross-project USER.md.",
         },
         content: {
           type: "string",
-          description: "Clean Markdown content to save (no secrets or credentials).",
+          description: "Clean Markdown content to save (no secrets or credentials). Match the user's primary language for headings/summaries while keeping exact English commands, flags, paths, and identifiers.",
         },
         topic: {
           type: "string",
@@ -134,7 +139,7 @@ export const TOOL_DEFINITIONS = [
         },
         description: {
           type: "string",
-          description: "scope='topic' only: one line saying what this topic covers (shown in the Topic Index and used for automatic recall). Provide it when creating a topic or when its subject changes.",
+          description: "scope='topic' only: one line saying what this topic covers (shown in the Topic Index and used for automatic recall). Match the user's language and include key English terms/commands; always provide it when creating a topic or expanding an existing topic's scope.",
         },
         mode: {
           type: "string",
@@ -147,11 +152,16 @@ export const TOOL_DEFINITIONS = [
         },
         clearPending: {
           type: "boolean",
-          description: "If true, clear queued pending turns (scoped to batchId if provided) after saving.",
+          description: "If true, clear queued pending turns (scoped to batchId/batchIds if provided) after saving.",
         },
         batchId: {
           type: "string",
           description: "Optional pending batchId to clear when clearPending=true so newer batches remain intact.",
+        },
+        batchIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of pending batchIds to clear when clearPending=true so unmentioned batches remain intact.",
         },
         conversationId: {
           type: "string",
@@ -164,7 +174,7 @@ export const TOOL_DEFINITIONS = [
   {
     name: "memory_delete",
     description:
-      "Delete a topic file, clear pending turns, or remove lines matching a substring from user.md / MEMORY.md / a topic file when the user asks to forget something.",
+      "Delete a topic file, clear pending turns, or remove lines matching a substring from USER.md / MEMORY.md / a topic file when the user asks to forget something.",
     inputSchema: {
       type: "object",
       properties: {
@@ -184,6 +194,11 @@ export const TOOL_DEFINITIONS = [
         batchId: {
           type: "string",
           description: "Optional pending batchId when scope='pending' to clear only that batch.",
+        },
+        batchIds: {
+          type: "array",
+          items: { type: "string" },
+          description: "Optional list of pending batchIds when scope='pending' to clear only those batches.",
         },
         cwd: {
           type: "string",
@@ -225,6 +240,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
     const batches = listPendingBatchesSync(paths, project.key);
     const pendingTurnsCount = batches.reduce((sum, b) => sum + (Array.isArray(b.turns) ? b.turns.length : 0), 0);
     const dreamDue = isDreamDueSync(paths, project, config);
+    const pendingHint = isPendingHintDueSync(paths, project, config);
     const includeRecentLogs = args?.includeRecentLogs !== false;
     let recentEvents = [];
     if (includeRecentLogs && existsSync(paths.logFile)) {
@@ -242,20 +258,56 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
           }
         });
     }
+    const diag = resolveExtractionDiagnostics(config, paths, env);
+    const { extractionMode } = diag;
+    const warnings = [];
+    if (extractionMode === "manual-only" && batches.length > 0) {
+      warnings.push(
+        `${batches.length} pending batch(es) (${pendingTurnsCount} turns) queued while automatic extraction is off (manual-only: inlineSync is disabled, stopFallback is "off", and pendingHintOnSessionStart is false). Run /memory-sync or enable inlineSync.`,
+      );
+    } else if (batches.length >= 10) {
+      warnings.push(
+        `Large pending backlog: ${batches.length} batch(es) (${pendingTurnsCount} turns) waiting. Run /memory-sync to drain them.`,
+      );
+    }
+    if (diag.agyBypassed) {
+      const minsLeft = Math.max(1, Math.ceil(diag.agyCircuit.remainingMs / 60_000));
+      warnings.push(
+        `agy-cli temporarily bypassed (${minsLeft}m cooldown) and fell back to ${extractionMode}: ${diag.agyCircuit.reason || "runner failure"}`,
+      );
+    } else if (diag.agyCircuit?.open) {
+      warnings.push(
+        `agy-cli recorded a recent failure (not bypassed because backend is explicitly "${config.backend}"): ${diag.agyCircuit.reason || "runner failure"}`,
+      );
+    }
     return {
       version: SERVER_INFO.version,
       healthy: true,
+      extractionMode,
+      hookHeadlessBackend: diag.hookHeadlessBackend,
+      ...(diag.agyCircuit?.open ? { agyCircuit: diag.agyCircuit, agyBypassed: diag.agyBypassed } : {}),
+      warnings,
       dataDir: paths.dataDir,
       configFileExists: existsSync(paths.configFile),
       settings: {
         enabled: config.enabled,
         extractModel: config.extractModel,
         dreamModel: config.dreamModel,
+        agyModel: config.agyModel || "(cli-default)",
+        agyEffort: config.agyEffort,
         stopFallback: config.stopFallback,
+        stopFallbackCooldownMinutes: config.stopFallbackCooldownMinutes,
+        inlineSync: {
+          enabled: config.inlineSync?.enabled !== false,
+          nudgeMinInvocations: config.inlineSync?.nudgeMinInvocations ?? 8,
+          maxBatchesPerTurn: config.inlineSync?.maxBatchesPerTurn ?? 3,
+          maxChars: config.inlineSync?.maxChars ?? 3600,
+        },
+        pendingHintOnSessionStart: config.pendingHintOnSessionStart,
         batchTurns: config.batchTurns,
         dreamThreshold: `${config.dreamMinSessions} sessions & ${config.dreamMinHours}h`,
       },
-      userFile: paths.userFile,
+      userFile: resolveUserFileForReadSync(paths) || paths.userFile,
       userLines: snapshot.userMd ? snapshot.userMd.split("\n").length : 0,
       project: {
         key: project.key,
@@ -267,9 +319,11 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
         topics: Object.keys(snapshot.topics),
         sessionsSinceDream: snapshot.meta.sessionsSinceDream || 0,
         dreamDue,
+        pendingHintDue: pendingHint.due,
         pendingBatchesCount: batches.length,
         pendingTurnsCount,
         lastExtractAt: snapshot.meta.lastExtractAt ? new Date(snapshot.meta.lastExtractAt).toISOString() : null,
+        lastMcpWriteAt: snapshot.meta.lastMcpWriteAt ? new Date(snapshot.meta.lastMcpWriteAt).toISOString() : null,
         lastDreamAt: snapshot.meta.lastDreamAt ? new Date(snapshot.meta.lastDreamAt).toISOString() : null,
       },
       ...(includeRecentLogs ? { recentEvents } : {}),
@@ -279,7 +333,8 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
   if (name === "memory_read") {
     const scope = String(args?.scope || "");
     if (scope === "user") {
-      const safeUser = assertWithinDataDir(paths.dataDir, paths.userFile);
+      const readable = resolveUserFileForReadSync(paths);
+      const safeUser = assertWithinDataDir(paths.dataDir, readable || paths.userFile);
       const content = existsSync(safeUser) ? await readFile(safeUser, "utf8") : "";
       return { scope, path: safeUser, content: content || "(empty)" };
     }
@@ -344,6 +399,14 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
 
     const rawContent = String(args?.content || "").trim();
     if (!rawContent) throw new Error("content must be non-empty");
+    // Validate optional batchId / batchIds BEFORE modifying any memory file so malformed
+    // targets fail fast and can never downgrade into clearing the entire pending queue.
+    const hasExplicitBatchArgs =
+      args?.batchId !== undefined || args?.batchIds !== undefined;
+    const clearTarget =
+      args?.clearPending || hasExplicitBatchArgs
+        ? resolvePendingClearArg(args?.batchId, args?.batchIds)
+        : "";
     const clean = `${redactSecrets(rawContent)}\n`;
 
     let rawTarget = "";
@@ -359,18 +422,56 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       throw new Error(`Unsupported scope: ${scope}`);
     }
 
-    const target = assertWithinDataDir(paths.dataDir, rawTarget);
     const lockName = scope === "user" ? "user-global" : `project-${project.key}`;
+    let writtenPath = assertWithinDataDir(paths.dataDir, rawTarget);
+    let governanceHint = "";
     const locked = await withLock(
       paths.locksDir,
       lockName,
       async () => {
+        if (scope === "user") {
+          await migrateLegacyUserFile(paths);
+          writtenPath = assertWithinDataDir(paths.dataDir, paths.userFile);
+        }
+        const target = writtenPath;
         const previousMemoryMd =
           scope === "project" && existsSync(target) ? await readFile(target, "utf8").catch(() => "") : "";
         if (scope === "topic") {
+          const safeFile = sanitizeTopicFilename(args?.topic);
           const existing = existsSync(target) ? await readFile(target, "utf8").catch(() => "") : "";
           const next = composeTopicContent({ existing, content: rawContent, mode, description: args?.description });
           await atomicWriteText(target, next, { dataDir: paths.dataDir });
+          const hints = [];
+          const lineCount = next.split("\n").length;
+          const descStr = String(args?.description || "").trim();
+          if (mode === "append" && existing.trim() && !descStr) {
+            const addedHeading = /^#{2,3}\s+/m.test(rawContent);
+            if (addedHeading || lineCount > 80) {
+              hints.push(
+                `Appended to topics/${safeFile} (${lineCount} lines) without updating \`description\`. ` +
+                  "If this added a new subject or expanded coverage, either split it into a dedicated topic file or update `description` (<= 100 chars, user's language + key English identifiers) so Topic Index and recall stay accurate.",
+              );
+            }
+          }
+          if (descStr.length > 110) {
+            hints.push(
+              `Topic \`description\` is ${descStr.length} chars (will be clipped near 160 chars in Topic Index). Keep descriptions under 100 chars.`,
+            );
+          }
+          if (lineCount > 100) {
+            hints.push(
+              `topics/${safeFile} is now ${lineCount} lines (> 100). Prefer splitting unrelated subjects into a smaller topic or rewriting cleanly to prune outdated/changelog entries rather than continuing to append.`,
+            );
+          }
+          const topicFiles = existsSync(proj.topicsDir)
+            ? (await readdir(proj.topicsDir).catch(() => [])).filter((f) => f.endsWith(".md"))
+            : [];
+          if (topicFiles.length > 15) {
+            hints.push(
+              `Project has ${topicFiles.length} topic files (> 15). Consider consolidating overlapping topics via /memory-dream.`,
+            );
+          }
+          governanceHint = hints.join(" ");
         } else if (mode === "append" && existsSync(target)) {
           const prev = await readFile(target, "utf8").catch(() => "");
           // MEMORY.md appends go above the generated Topic Index, never after it.
@@ -385,7 +486,20 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
           await atomicWriteText(target, clean, { dataDir: paths.dataDir });
         }
         // Keep MEMORY.md's Topic Index in sync with the topic files (also restores it after a full rewrite).
-        if (scope !== "user") await rebuildTopicIndex(paths, project, { previousMemoryMd });
+        if (scope !== "user") {
+          await rebuildTopicIndex(paths, project, { previousMemoryMd });
+          if (scope === "project" && existsSync(proj.memoryFile)) {
+            const memLines = (await readFile(proj.memoryFile, "utf8").catch(() => "")).split("\n").length;
+            if (memLines > 160) {
+              governanceHint = [
+                governanceHint,
+                `MEMORY.md is now ${memLines} lines (> 160). Move detailed notes into topics/*.md or run /memory-dream.`,
+              ]
+                .filter(Boolean)
+                .join(" ");
+            }
+          }
+        }
       },
       { waitMs: 5000 },
     );
@@ -393,13 +507,23 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       throw new Error(`Timed out waiting for lock "${lockName}"`);
     }
 
-    const batchId = String(args?.batchId || "").trim();
-    const pending = readPendingExtractSync(paths, project.key, batchId);
-    const conversationId = String(args?.conversationId || pending?.conversationId || "").trim();
+    const batchId = typeof clearTarget === "string" ? clearTarget : "";
+    const batchIdList = Array.isArray(clearTarget) ? clearTarget : batchId ? [batchId] : [];
+    // Collect all unique source conversationIds from every explicitly targeted pending batch
+    // so multi-batch `batchIds` drains still count all contributing sessions toward Auto Dream.
+    const pendingConversationIds = [];
+    for (const id of batchIdList) {
+      const batch = readPendingExtractSync(paths, project.key, id);
+      const cid = String(batch?.conversationId || "").trim();
+      if (cid && !pendingConversationIds.includes(cid)) pendingConversationIds.push(cid);
+    }
+    const explicitConversationId = String(args?.conversationId || env.ANTIGRAVITY_CONVERSATION_ID || "").trim();
     await recordMcpWriteActivity(paths, project, {
-      conversationId,
+      conversationId: explicitConversationId,
+      conversationIds: pendingConversationIds,
       clearPending: Boolean(args?.clearPending),
-      batchId,
+      batchId: args?.batchId,
+      batchIds: args?.batchIds,
     });
     await logger.info("mcp_memory_write", {
       scope,
@@ -408,15 +532,18 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       topic: scope === "topic" ? sanitizeTopicFilename(args?.topic) : undefined,
       clearPending: Boolean(args?.clearPending),
       ...(batchId ? { batchId } : {}),
+      ...(Array.isArray(clearTarget) ? { batchIds: clearTarget } : {}),
     });
 
     return {
       ok: true,
       scope,
       mode,
-      path: target,
+      path: writtenPath,
       clearedPending: Boolean(args?.clearPending),
       ...(batchId && args?.clearPending ? { batchId } : {}),
+      ...(Array.isArray(clearTarget) && args?.clearPending ? { batchIds: clearTarget } : {}),
+      ...(governanceHint ? { hint: governanceHint } : {}),
     };
   }
 
@@ -425,10 +552,21 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
     const matchText = String(args?.matchText || "").trim();
 
     if (scope === "pending") {
-      const batchId = String(args?.batchId || "").trim();
-      await clearPendingExtract(paths, project.key, batchId);
-      await logger.info("mcp_pending_cleared", { projectKey: project.key, ...(batchId ? { batchId } : {}) });
-      return { ok: true, scope: "pending", cleared: true, ...(batchId ? { batchId } : {}) };
+      const clearTarget = resolvePendingClearArg(args?.batchId, args?.batchIds);
+      const batchId = typeof clearTarget === "string" ? clearTarget : "";
+      await clearPendingExtract(paths, project.key, clearTarget);
+      await logger.info("mcp_pending_cleared", {
+        projectKey: project.key,
+        ...(batchId ? { batchId } : {}),
+        ...(Array.isArray(clearTarget) ? { batchIds: clearTarget } : {}),
+      });
+      return {
+        ok: true,
+        scope: "pending",
+        cleared: true,
+        ...(batchId ? { batchId } : {}),
+        ...(Array.isArray(clearTarget) ? { batchIds: clearTarget } : {}),
+      };
     }
 
     let rawTarget = "";
@@ -442,12 +580,17 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       throw new Error(`Unsupported scope: ${scope}`);
     }
 
-    const target = assertWithinDataDir(paths.dataDir, rawTarget);
     const lockName = scope === "user" ? "user-global" : `project-${project.key}`;
+    let deleteTarget = assertWithinDataDir(paths.dataDir, rawTarget);
     const locked = await withLock(
       paths.locksDir,
       lockName,
       async () => {
+        if (scope === "user") {
+          await migrateLegacyUserFile(paths);
+          deleteTarget = assertWithinDataDir(paths.dataDir, paths.userFile);
+        }
+        const target = deleteTarget;
         if (!existsSync(target)) {
           return { ok: true, scope, path: target, removed: 0, note: "file did not exist" };
         }
@@ -463,7 +606,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
         }
 
         if (!matchText) {
-          throw new Error("matchText is required when deleting entries from user.md or MEMORY.md");
+          throw new Error("matchText is required when deleting entries from USER.md or MEMORY.md");
         }
 
         const prev = await readFile(target, "utf8");

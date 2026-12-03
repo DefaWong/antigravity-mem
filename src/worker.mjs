@@ -4,14 +4,14 @@ import { mkdir, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { loadConfig } from "./config.mjs";
+import { loadConfig, normalizeStopFallback } from "./config.mjs";
 import { isInternalInvocation } from "./internal-guard.mjs";
 import { withLock } from "./lock.mjs";
 import { createLogger } from "./logger.mjs";
 import { isExcludedWorkspace, resolveProject } from "./project.mjs";
 import { buildDreamPrompt, buildExtractPromptWithMeta, parseJsonResponse } from "./prompts.mjs";
 import { redactSecrets } from "./redact.mjs";
-import { runExtractionModel } from "./runner/index.mjs";
+import { recordRunnerOutcome, runExtractionModel, selectBackend } from "./runner/index.mjs";
 import {
   applyMemoryPatch,
   atomicWriteJson,
@@ -21,6 +21,7 @@ import {
   readMemorySnapshot,
   recordBackgroundSaveNotice,
   recordSessionActivity,
+  savePendingExtract,
 } from "./store.mjs";
 import { extractIncrementalTurns, readOpeningUserPromptSync, resolveFullTranscriptPath } from "./transcript.mjs";
 
@@ -38,8 +39,8 @@ export function cursorPathFor(paths, conversationId) {
   return join(paths.cursorsDir, `${safeId(conversationId)}.json`);
 }
 
-// The PreInvocation hook owns these cursor fields and may update them while a worker's model call is in flight.
-const HOOK_OWNED_CURSOR_FIELDS = ["lastCheckpoint", "lastRecallStep", "recalledIds"];
+// The PreInvocation/Stop hooks own these cursor fields and may update them while a worker's model call is in flight.
+const HOOK_OWNED_CURSOR_FIELDS = ["lastCheckpoint", "lastRecallStep", "lastNudgeUserStep", "recalledIds", "lastFallbackAt"];
 
 async function writeCursor(paths, cursorFile, data) {
   const onDisk = readJsonSync(cursorFile, null) || {};
@@ -76,7 +77,7 @@ export function shouldTriggerExtraction({
   const totalChars = pendingTurns.reduce((sum, t) => sum + String(t.content || "").length, 0);
   const oldestAt = pendingTurns.reduce((min, t) => Math.min(min, Number(t.capturedAt || now)), now);
   const idleMs = Math.max(1, Number(config.idleFlushMinutes || 30)) * 60_000;
-  const deepWorkSteps = Math.max(1, Number(config.deepWorkSteps || 6));
+  const deepWorkSteps = Math.max(1, Number(config.deepWorkSteps || 10));
 
   if (totalChars < Number(config.minChars || 120)) {
     return { run: false, reason: "below_min_chars" };
@@ -91,6 +92,119 @@ export function shouldTriggerExtraction({
     return { run: true, reason: "idle_flush" };
   }
   return { run: false, reason: "accumulating" };
+}
+
+const MILESTONE_CMD_RE =
+  /\b(?:ssh|scp|rsync|docker(?:\s+compose)?|kubectl|helm|terraform|release\.sh|publish|deploy|build_dmg|pkgbuild|productbuild|cargo\s+build\s+--release)\b/i;
+
+const TRIVIAL_READONLY_CMDS = new Set([
+  "ls",
+  "cat",
+  "head",
+  "tail",
+  "grep",
+  "rg",
+  "find",
+  "ps",
+  "pwd",
+  "echo",
+  "which",
+  "true",
+  "wc",
+  "stat",
+  "git:status",
+  "git:diff",
+  "git:log",
+  "git:branch",
+]);
+
+function commandSignature(commandLine) {
+  let cmd = String(commandLine || "").trim();
+  // Walk to the last chained segment after `&&` / `;` when prefixed with `cd ...`, `export ...`, or `set ...`.
+  const parts = cmd.split(/\s*(?:&&|;)\s*/).filter(Boolean);
+  let chosen = parts[0] || cmd;
+  for (const part of parts) {
+    if (/^(?:cd|export|set|unset|source|\.)\b/.test(part)) continue;
+    chosen = part;
+    break;
+  }
+  const tokens = chosen
+    .replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+|sudo|env|npx|bunx)\s+)+/, "")
+    .trim()
+    .split(/\s+/)
+    .filter(Boolean);
+  if (tokens.length === 0) return "";
+  const bin = tokens[0].replace(/^.*\//, "").toLowerCase();
+  if (bin === "git" && tokens[1]) return `git:${tokens[1].toLowerCase()}`;
+  return bin;
+}
+
+/**
+ * Detect high-value operational tool activity:
+ * - A verified infra/release/deploy/packaging command (`→ exit 0`), OR
+ * - A chronological failure -> fix sequence for the same non-trivial tool/command.
+ */
+export function hasMilestoneToolSignal(turns) {
+  const failedCmds = new Set();
+  for (const t of turns || []) {
+    if (t.role !== "tool") continue;
+    for (const line of String(t.content || "").split("\n")) {
+      if (!line.startsWith("$ ")) continue;
+      const body = line.slice(2);
+      const exitMatch = body.match(/\s+→ exit (-?\d+)$/);
+      if (!exitMatch) continue;
+      const code = Number(exitMatch[1]);
+      const cmdPart = body.slice(0, exitMatch.index);
+      const sig = commandSignature(cmdPart);
+      if (code !== 0) {
+        if (sig && !TRIVIAL_READONLY_CMDS.has(sig)) failedCmds.add(sig);
+      } else {
+        if (MILESTONE_CMD_RE.test(cmdPart)) return true;
+        if (sig && failedCmds.has(sig)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Decide whether Desktop `Stop` hook should request a non-blocking continuation Flash subagent
+ * according to the graded `stopFallback` policy ("off" | "explicit" | "smart" | "always").
+ */
+export function shouldTriggerStopFallback({
+  triggerReason,
+  pendingTurns,
+  deferredUserTurns = 0,
+  stepDelta = 0,
+  config,
+  lastFallbackAt = 0,
+  now = Date.now(),
+}) {
+  const mode = normalizeStopFallback(config?.stopFallback);
+  if (mode === "off") return { run: false, reason: "fallback_off" };
+  if (triggerReason === "explicit_remember_intent") {
+    return { run: true, reason: "explicit_remember_intent" };
+  }
+  if (mode === "explicit") return { run: false, reason: "fallback_explicit_only" };
+  if (mode === "always") return { run: true, reason: triggerReason || "fallback_always" };
+
+  const cooldownMs = Math.max(0, Number(config?.stopFallbackCooldownMinutes ?? 20)) * 60_000;
+  if (lastFallbackAt > 0 && cooldownMs > 0 && now - Number(lastFallbackAt) < cooldownMs) {
+    return { run: false, reason: "fallback_cooldown" };
+  }
+
+  const userTurns =
+    (pendingTurns || []).filter((t) => t.role === "user").length + Math.max(0, Number(deferredUserTurns || 0));
+  const smartBatchTurns = Math.max(1, Number(config?.smartBatchTurns ?? 6));
+  const smartDeepWorkSteps = Math.max(1, Number(config?.smartDeepWorkSteps ?? 18));
+  const deepWorkSteps = Math.max(1, Number(config?.deepWorkSteps ?? 10));
+
+  if (userTurns >= smartBatchTurns) return { run: true, reason: "smart_batch_turns" };
+  if (Number(stepDelta || 0) >= smartDeepWorkSteps) return { run: true, reason: "smart_deep_work" };
+  if (Number(stepDelta || 0) >= deepWorkSteps && hasMilestoneToolSignal(pendingTurns)) {
+    return { run: true, reason: "smart_milestone_tool" };
+  }
+  return { run: false, reason: "smart_below_milestone" };
 }
 
 /**
@@ -194,7 +308,14 @@ export async function runAutoDreamForProject(
       logger,
     });
 
-    const patch = parseJsonResponse(output);
+    let patch;
+    try {
+      patch = parseJsonResponse(output);
+    } catch (err) {
+      await recordRunnerOutcome(paths, backend, { ok: false, error: `dream parse failed: ${err?.message || String(err)}` });
+      throw err;
+    }
+    await recordRunnerOutcome(paths, backend, { ok: true });
     let applied = null;
     if (!patch.noop) {
       applied = await applyMemoryPatch(paths, project, patch, { expectedMtimes: snapshot.fileMtimes });
@@ -320,6 +441,32 @@ export async function processStopJob(
       turns: pendingTurns,
     });
 
+    const maybeHandoffToInline = async (backend, errMessage) => {
+      const remainingHeadless = selectBackend(config, env, paths);
+      if (remainingHeadless || config.inlineSync?.enabled === false) return null;
+      const { batchId } = await savePendingExtract(
+        paths,
+        project,
+        { conversationId, turns: pendingTurns, trigger: "headless_fallback" },
+        config,
+      );
+      await writeCursor(paths, cursorFile, { ...updatedCursor, pendingTurns: [], pendingStepDelta: 0 });
+      await logger.warn("extract_handed_off_to_inline", {
+        projectKey: project.key,
+        conversationId,
+        backend: backend || "",
+        batchId,
+        pendingCount: pendingTurns.length,
+        error: errMessage,
+      });
+      return {
+        status: "handed_off_to_inline",
+        backend: backend || "",
+        batchId,
+        error: errMessage,
+      };
+    };
+
     let result;
     try {
       result = await runModel({
@@ -332,6 +479,9 @@ export async function processStopJob(
         logger,
       });
     } catch (err) {
+      const errMessage = err?.message || String(err);
+      const handedOff = await maybeHandoffToInline(err?.backend || "", errMessage);
+      if (handedOff) return handedOff;
       // Preserve redacted pendingTurns and cursor progress so a later Stop retries cleanly.
       await writeCursor(paths, cursorFile, updatedCursor);
       await logger.error("extract_runner_failed", err, {
@@ -339,17 +489,23 @@ export async function processStopJob(
         conversationId,
         pendingCount: pendingTurns.length,
       });
-      return { status: "failed", error: err?.message || String(err) };
+      return { status: "failed", error: errMessage };
     }
 
     let patch;
     try {
       patch = parseJsonResponse(result.output, { additiveOnly: true });
     } catch (err) {
+      const errMessage = err?.message || String(err);
+      await recordRunnerOutcome(paths, result.backend, { ok: false, error: `parse failed: ${errMessage}` });
+      const handedOff = await maybeHandoffToInline(result.backend, errMessage);
+      if (handedOff) return handedOff;
       await writeCursor(paths, cursorFile, updatedCursor);
       await logger.error("extract_parse_failed", err, { projectKey: project.key, conversationId });
-      return { status: "parse_failed", error: err?.message || String(err) };
+      return { status: "parse_failed", error: errMessage };
     }
+
+    await recordRunnerOutcome(paths, result.backend, { ok: true });
 
     let applied = null;
     if (!patch.noop) {
@@ -380,7 +536,7 @@ export async function processStopJob(
       lastExtractedAt: now,
     });
 
-    await recordSessionActivity(paths, project, conversationId);
+    await recordSessionActivity(paths, project, conversationId, { extracted: true });
     if (config.notifyBackgroundSaves !== false && applied) {
       await recordBackgroundSaveNotice(paths, project, { kind: "extract", reason: patch.reason, applied });
     }
@@ -431,6 +587,24 @@ export async function processStopJob(
   return locked.value;
 }
 
+export async function processWorkerPayload(
+  payload,
+  { config, paths, env = process.env, force = false, runModel = runExtractionModel } = {},
+) {
+  if (payload?.mode === "dream") {
+    const project = resolveProject(payload.cwd, payload.workspacePaths);
+    return runAutoDreamForProject(project, {
+      config,
+      paths,
+      env,
+      sourceTranscriptPath: payload.transcriptPath || "",
+      force,
+      runModel,
+    });
+  }
+  return processStopJob(payload, { config, paths, env, force, runModel });
+}
+
 async function main() {
   const { config, paths } = loadConfig();
   const logger = createLogger(paths.logFile, "worker", { debug: config.debug });
@@ -455,7 +629,7 @@ async function main() {
   }
 
   await mkdir(paths.cursorsDir, { recursive: true, mode: 0o700 });
-  await processStopJob(payload, { config, paths, force });
+  await processWorkerPayload(payload, { config, paths, force });
 }
 
 function isEntrypoint(metaUrl) {

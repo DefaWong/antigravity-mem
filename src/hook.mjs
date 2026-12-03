@@ -14,24 +14,37 @@ import { selectBackend } from "./runner/index.mjs";
 import {
   atomicWriteJson,
   buildBackgroundSaveNoticeBlock,
+  buildInTurnNudgeBlock,
   buildInjectionBlock,
+  buildInlineSyncBlock,
+  claimInlinePendingBatches,
+  claimPendingHint,
+  clearPendingExtract,
   consumeBackgroundSaveNotices,
   getProjectPaths,
   isDreamDueSync,
+  listPendingBatchesSync,
+  prunePendingBatches,
   readJsonSync,
   recordSessionActivity,
   savePendingExtract,
 } from "./store.mjs";
 import {
+  analyzeMemoryWritesSince,
   extractIncrementalTurns,
-  hasMemoryWriteToolCallSince,
   latestCheckpointStep,
   latestUserInputStep,
+  parseJsonlSteps,
   readOpeningUserPromptSync,
   readTranscriptSync,
   readTranscriptTailSync,
 } from "./transcript.mjs";
-import { cursorPathFor, shouldTriggerExtraction, sweepStaleProjectCursors } from "./worker.mjs";
+import {
+  cursorPathFor,
+  shouldTriggerExtraction,
+  shouldTriggerStopFallback,
+  sweepStaleProjectCursors,
+} from "./worker.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKER_PATH = join(__dirname, "worker.mjs");
@@ -95,8 +108,8 @@ function buildAppSubagentFallbackReason({ project, trigger, model, batchId }) {
     INTERNAL_SENTINEL,
     `Extract durable, reusable memories for project \`${project.name}\` (cwd="${cwd}", batchId="${batchId}").`,
     `1. Call the \`antigravity-mem_memory\` MCP server tools: \`memory_read(scope="pending", batchId="${batchId}", cwd="${cwd}")\`, \`memory_read(scope="project", cwd="${cwd}")\`, and \`memory_read(scope="user")\`. (If the \`antigravity-mem_memory\` MCP server is not yet attached in this conversation, reply briefly that a new conversation is needed to load the MCP server and stop.)`,
-    `2. Decide whether any durable, reusable knowledge deserves retention: test-box/staging/SSH access patterns & env setup (\`topics/infra.md\`, aliases/env-var names only, NEVER secrets), verified build/test/deploy commands, hard-won debugging pitfalls (\`topics/debugging.md\`), architectural decisions/conventions, or standing user preferences/corrections. Do NOT overgeneralize a single-task request into a standing preference, and never store secrets or transient status.`,
-    `3. If worth keeping, save via \`memory_write(..., cwd="${cwd}", batchId="${batchId}", clearPending=true)\` on your final write (keep MEMORY.md <= 180 lines; place bulky details in topics/<slug>.md and link them). If nothing merits retention, call \`memory_delete(scope="pending", batchId="${batchId}", cwd="${cwd}")\`.`,
+    `2. Decide whether any durable, reusable knowledge deserves retention: test-box/staging/SSH access patterns & env setup (\`topics/infra.md\`, aliases/env-var names only, NEVER secrets), verified build/test/release/deploy commands, hard-won debugging pitfalls (\`topics/debugging.md\`), settled architecture or user-confirmed product/UX decisions, or standing user preferences/corrections. Do NOT overgeneralize a single-task request into a standing preference, and never store secrets or transient status.`,
+    `3. If worth keeping, save via \`memory_write(..., cwd="${cwd}", batchId="${batchId}", clearPending=true)\` on your final write (one focused subject per topic file; write \`description\` and headings in the user's primary language while keeping key English commands/identifiers so bilingual recall works; update existing topics when prior decisions change; keep MEMORY.md <= 180 lines). If nothing merits retention, call \`memory_delete(scope="pending", batchId="${batchId}", cwd="${cwd}")\`.`,
     `4. Reply with a 1-line summary.`,
   ].join("\n");
 }
@@ -127,15 +140,71 @@ export async function handleHookEvent(
   }
 
   if (event === "session-start") {
-    const dreamDue = Boolean(config.dreamHintOnSessionStart && isDreamDueSync(paths, project, config));
+    await prunePendingBatches(paths, project.key, config);
+    const headlessBackend = detectBackend(config, env, paths);
+    const inlineEnabled = config.inlineSync?.enabled !== false;
+    const inlineActive = !headlessBackend && inlineEnabled;
+
+    let pendingHint;
+    if (inlineEnabled) {
+      // Whenever inlineSync is enabled (either active desktop-inline or draining pre-agy leftovers in headless mode),
+      // PreInvocation silently handles pending batches in-turn instead of spawning a SessionStart subagent.
+      const batches = listPendingBatchesSync(paths, project.key);
+      const turnsCount = batches.reduce((sum, b) => sum + (Array.isArray(b.turns) ? b.turns.length : 0), 0);
+      pendingHint = {
+        due: false,
+        batchCount: batches.length,
+        turnsCount,
+        reason: headlessBackend ? "headless_mode" : "inline_mode",
+      };
+    } else {
+      // Atomically check & claim the Pending Sync cooldown window under the project lock.
+      // Serialize maintenance hints: never inject Pending Memory Sync and Auto Dream concurrently,
+      // or Auto Dream could overwrite newly synced memories before seeing them.
+      pendingHint = await claimPendingHint(paths, project, config);
+    }
+
+    // When a headless backend is active and Auto Dream is due (with no unextracted pending batches
+    // blocking it), dispatch a silent standalone background dream job so projects that proactively
+    // save via MCP never starve Auto Dream.
+    const dreamThresholdMet = Boolean(isDreamDueSync(paths, project, config));
+    const headlessDreamDispatched = Boolean(
+      headlessBackend && config.dreamEnabled !== false && dreamThresholdMet && pendingHint.batchCount === 0,
+    );
+    if (headlessDreamDispatched) {
+      spawnWorker(
+        paths,
+        {
+          mode: "dream",
+          conversationId: input?.conversationId || "",
+          transcriptPath: input?.transcriptPath || "",
+          cwd: input?.cwd || project.cwd,
+          workspacePaths: input?.workspacePaths,
+        },
+        env,
+      );
+    }
+
+    const rawDreamDue = Boolean(!headlessBackend && config.dreamHintOnSessionStart && dreamThresholdMet);
+    const hasPendingBlocker = inlineActive ? pendingHint.batchCount > 0 : pendingHint.due;
+    const dreamDue = hasPendingBlocker ? false : rawDreamDue;
     const block = buildInjectionBlock(paths, project, config.inject, {
       dreamDue,
       dreamModel: config.dreamModel || config.extractModel || "flash",
+      pendingHint,
+      extractModel: config.extractModel || "flash",
+      inlineMode: inlineActive,
     });
     await logger.info("session_start", {
       projectKey: project.key,
       injected: Boolean(block),
+      headlessBackend: headlessBackend || null,
+      ...(headlessDreamDispatched ? { dreamDispatchedHeadless: true } : {}),
+      inlineMode: inlineActive,
       dreamDue,
+      ...(rawDreamDue && hasPendingBlocker ? { dreamDeferredByPending: true } : {}),
+      pendingHintDue: Boolean(pendingHint.due),
+      pendingBatches: pendingHint.batchCount,
       chars: block.length,
       envCaps: envCapabilities(env),
     });
@@ -157,15 +226,20 @@ export async function handleHookEvent(
     });
     let cursorChanged = false;
     const blocks = [];
+    const invocationNum = Number(input?.invocationNum || 0);
+    const headlessBackend = detectBackend(config, env, paths);
+    const inlineCfg = config.inlineSync || {};
+    const inlineEnabled = inlineCfg.enabled !== false;
+    const inlineActive = !headlessBackend && inlineEnabled;
 
     // 1. Re-inject the memory index once after AGY compacts the session (a new CHECKPOINT step appeared).
-    if (Number(input?.invocationNum || 0) === 0) {
+    if (invocationNum === 0) {
       const checkpoint = latestCheckpointStep(readTranscriptSync(input.transcriptPath));
       if (checkpoint !== null && cursor.lastCheckpoint !== checkpoint) {
         // Compaction drops previously injected recall blocks from context, so they become eligible again.
         cursor = { ...cursor, lastCheckpoint: checkpoint, recalledIds: [] };
         cursorChanged = true;
-        const block = buildInjectionBlock(paths, project, config.inject);
+        const block = buildInjectionBlock(paths, project, config.inject, { inlineMode: inlineActive });
         if (block) blocks.push(block);
         await logger.info("compaction_reinject", {
           projectKey: project.key,
@@ -175,14 +249,18 @@ export async function handleHookEvent(
       }
     }
 
-    // 2. Once per explicit user request: background-save notices + relevant topic recall. Checked on every
-    //    invocation and de-duplicated by USER_INPUT step index, so it fires on whichever model call first
-    //    sees the new request.
+    // 2. Once per explicit user request: background-save notices + relevant topic recall + silent inline pending sync.
+    //    Checked on every invocation and de-duplicated by USER_INPUT step index, so it fires on whichever model call
+    //    first sees the new request.
     const recallCfg = config.recall || {};
     const wantsRecall = recallCfg.enabled !== false;
     const wantsNotices = config.notifyBackgroundSaves !== false;
-    if (wantsRecall || wantsNotices) {
-      const latestUser = latestUserInputStep(
+    const nudgeMinInvocations = Math.max(1, Number(inlineCfg.nudgeMinInvocations ?? 8));
+    const wantsNudgeCheck = inlineActive && invocationNum >= nudgeMinInvocations;
+
+    let latestUser = null;
+    if (wantsRecall || wantsNotices || inlineEnabled) {
+      latestUser = latestUserInputStep(
         readTranscriptTailSync(input.transcriptPath, Number(recallCfg.transcriptTailBytes) || undefined),
       );
       const lastRecallStep = Number.isInteger(cursor.lastRecallStep) ? cursor.lastRecallStep : -1;
@@ -217,7 +295,7 @@ export async function handleHookEvent(
               projectKey: project.key,
               conversationId: input.conversationId,
               userStep: latestUser.stepIndex,
-              invocationNum: Number(input?.invocationNum || 0),
+              invocationNum,
               candidates: candidates.length,
               queryTerms: result.queryTermCount,
               hits: result.hitCount,
@@ -225,6 +303,66 @@ export async function handleHookEvent(
               selected: result.selected.map((c) => ({ id: c.id, score: Math.round(c.score * 100) / 100 })),
               tookMs: Math.round((performance.now() - startedAt) * 10) / 10,
               inputKeys: Object.keys(input || {}).sort(),
+            });
+          }
+        }
+
+        if (inlineEnabled) {
+          const inlineClaim = await claimInlinePendingBatches(paths, project, config);
+          if (inlineClaim.claimed.length > 0) {
+            const syncBlock = buildInlineSyncBlock(project, inlineClaim.claimed, {
+              remainingCount: inlineClaim.remainingCount,
+              maxChars: inlineCfg.maxChars,
+            });
+            if (syncBlock) {
+              blocks.push(syncBlock);
+              await logger.info("inline_sync_injected", {
+                projectKey: project.key,
+                conversationId: input.conversationId,
+                userStep: latestUser.stepIndex,
+                batchIds: inlineClaim.claimed.map((b) => b.batchId),
+                remainingCount: inlineClaim.remainingCount,
+                chars: syncBlock.length,
+              });
+            }
+          }
+        }
+      }
+    }
+
+    // 3. In-turn anti-forget nudge: once per deep turn (`invocationNum >= nudgeMinInvocations`),
+    //    if no direct (non-pending-drain) `memory_write` happened yet in this turn, inject a tiny
+    //    silent reminder before the agent wraps up.
+    if (wantsNudgeCheck) {
+      let fullJsonl = null;
+      let activeUserStep = latestUser ? latestUser.stepIndex : null;
+      if (activeUserStep === null) {
+        // Tail may omit the opening USER_INPUT after huge tool outputs or bare artifact approvals.
+        fullJsonl = readTranscriptSync(input.transcriptPath);
+        for (const s of parseJsonlSteps(fullJsonl)) {
+          if (s.type === "USER_INPUT" && s.source === "USER_EXPLICIT" && Number.isInteger(Number(s.step_index))) {
+            activeUserStep = Number(s.step_index);
+          }
+        }
+        if (activeUserStep === null && Number.isInteger(cursor.lastRecallStep) && cursor.lastRecallStep >= 0) {
+          activeUserStep = cursor.lastRecallStep;
+        }
+      }
+
+      if (activeUserStep !== null && cursor.lastNudgeUserStep !== activeUserStep) {
+        cursor = { ...cursor, lastNudgeUserStep: activeUserStep };
+        cursorChanged = true;
+        const jsonl = fullJsonl !== null ? fullJsonl : readTranscriptSync(input.transcriptPath);
+        const writes = analyzeMemoryWritesSince(jsonl, activeUserStep);
+        if (!writes.wroteDirectAny) {
+          const nudgeBlock = buildInTurnNudgeBlock(project);
+          if (nudgeBlock) {
+            blocks.push(nudgeBlock);
+            await logger.info("in_turn_nudge", {
+              projectKey: project.key,
+              conversationId: input.conversationId,
+              userStep: activeUserStep,
+              invocationNum,
             });
           }
         }
@@ -281,36 +419,109 @@ export async function handleHookEvent(
 
     const jsonl = readTranscriptSync(input.transcriptPath);
     const prevLastStep = Number(cursor.lastStep ?? -1);
-    const { turns: newTurns, lastStep } = extractIncrementalTurns(jsonl, prevLastStep, {
-      includeTools: config.extractToolActivity !== false,
-    });
-    const stepDelta = Math.max(0, lastStep - prevLastStep);
-    const effectiveStepDelta = Math.max(Number(cursor.pendingStepDelta || 0), stepDelta);
+    const includeTools = config.extractToolActivity !== false;
+    let {
+      turns: newTurns,
+      lastStep,
+      matchedPriorBgTask,
+      matchedPriorBgUser,
+    } = extractIncrementalTurns(jsonl, prevLastStep, { includeTools });
+    let stepDelta = Math.max(0, lastStep - prevLastStep);
 
-    // If THIS conversation already succeeded in calling MCP `memory_write` since `prevLastStep`,
-    // count the session toward Auto Dream and skip redundant background extraction.
-    const wroteViaToolThisTurn = hasMemoryWriteToolCallSince(jsonl, prevLastStep);
-    if (wroteViaToolThisTurn) {
-      await recordSessionActivity(paths, project, input.conversationId);
-      await atomicWriteJson(
-        cursorFile,
-        {
-          ...cursor,
+    // Inspect MCP `memory_write` activity since `prevLastStep`:
+    // - A historical pending-batch drain (`clearPending=true`, e.g. from `inline-sync`) archives PRIOR turns
+    //   and must NEVER mark the current turn's own project work as already saved.
+    // - A direct user-only write (`scope="user"`) must not suppress project extraction or wipe project pendingTurns.
+    // - A direct project/topic write uses `lastDirectProjectWriteStep` as its boundary and skips redundant
+    //   extraction only when no substantial work happened after it and no earlier unsaved `cursor.pendingTurns` remain.
+    const writes = analyzeMemoryWritesSince(jsonl, prevLastStep);
+    const deepWorkSteps = Math.max(1, Number(config.deepWorkSteps || 10));
+    const existingPending = Array.isArray(cursor.pendingTurns) ? cursor.pendingTurns : [];
+    const headlessBackend = detectBackend(config, env, paths);
+
+    if (writes.wroteDirectProjectOrTopic) {
+      await recordSessionActivity(paths, project, input.conversationId, { extracted: false });
+      const writeBoundary =
+        writes.lastDirectProjectWriteStep >= 0 ? writes.lastDirectProjectWriteStep : writes.lastDirectWriteStep;
+      const postWrite = extractIncrementalTurns(jsonl, writeBoundary, { includeTools });
+      const postStepDelta = Math.max(0, lastStep - writeBoundary);
+      const hasPostWork =
+        postStepDelta >= deepWorkSteps ||
+        postWrite.turns.some((t) => t.role === "user") ||
+        postWrite.matchedPriorBgTask;
+
+      if (!hasPostWork && existingPending.length === 0) {
+        await atomicWriteJson(
+          cursorFile,
+          {
+            ...cursor,
+            projectKey: project.key,
+            lastStep,
+            lastStopAt: now,
+            pendingStepDelta: 0,
+            pendingTurns: [],
+            updatedAt: now,
+          },
+          { dataDir: paths.dataDir },
+        );
+        const dreamDispatched = Boolean(
+          headlessBackend &&
+            config.dreamEnabled !== false &&
+            isDreamDueSync(paths, project, config) &&
+            listPendingBatchesSync(paths, project.key).length === 0,
+        );
+        if (dreamDispatched) {
+          spawnWorker(
+            paths,
+            {
+              mode: "dream",
+              conversationId: input.conversationId,
+              transcriptPath: input.transcriptPath,
+              cwd: input.cwd,
+              workspacePaths: input.workspacePaths,
+            },
+            env,
+          );
+        }
+        await logger.info("stop_already_saved_via_mcp", {
           projectKey: project.key,
-          lastStep,
-          lastStopAt: now,
-          pendingStepDelta: 0,
-          pendingTurns: [],
-          updatedAt: now,
-        },
-        { dataDir: paths.dataDir },
-      );
-      await logger.info("stop_already_saved_via_mcp", {
-        projectKey: project.key,
-        conversationId: input.conversationId,
-      });
-      return {};
+          conversationId: input.conversationId,
+          scopes: writes.scopes,
+          ...(dreamDispatched ? { dreamDispatchedHeadless: true } : {}),
+        });
+        return {};
+      }
+
+      if (hasPostWork) {
+        const lastUserInTurn = [...newTurns].reverse().find((t) => t.role === "user");
+        newTurns =
+          lastUserInTurn && !postWrite.turns.some((t) => t.role === "user")
+            ? [lastUserInTurn, ...postWrite.turns]
+            : postWrite.turns;
+        matchedPriorBgTask = postWrite.matchedPriorBgTask;
+        matchedPriorBgUser = postWrite.matchedPriorBgUser || matchedPriorBgUser;
+        stepDelta = postStepDelta;
+      } else {
+        newTurns = [];
+        matchedPriorBgTask = false;
+        stepDelta = 0;
+      }
+    } else if (writes.wroteDirectUserOnly) {
+      await recordSessionActivity(paths, project, input.conversationId, { extracted: false });
     }
+
+    // If a background run_command completed AFTER its originating user turn was already dequeued by an earlier
+    // Stop hook, re-attach the originating user request so `shouldTriggerExtraction` does not discard it as `no_user_turns`.
+    if (
+      matchedPriorBgTask &&
+      matchedPriorBgUser &&
+      !newTurns.some((t) => t.role === "user") &&
+      !existingPending.some((t) => t.role === "user")
+    ) {
+      newTurns = [{ stepIndex: prevLastStep, role: "user", content: matchedPriorBgUser }, ...newTurns];
+    }
+
+    const effectiveStepDelta = Math.max(Number(cursor.pendingStepDelta || 0), stepDelta);
 
     // Redact secrets immediately before storing turns in cursor or dispatching workers.
     const stampedNew = newTurns.map((t) => ({
@@ -318,8 +529,8 @@ export async function handleHookEvent(
       content: redactSecrets(String(t.content || "")),
       capturedAt: now,
     }));
-    const pendingTurns = [...(Array.isArray(cursor.pendingTurns) ? cursor.pendingTurns : []), ...stampedNew];
-    const gate = shouldTriggerExtraction({
+    const pendingTurns = [...existingPending, ...stampedNew];
+    let gate = shouldTriggerExtraction({
       newTurns: stampedNew,
       pendingTurns,
       config,
@@ -327,6 +538,35 @@ export async function handleHookEvent(
       force: false,
       now,
     });
+
+    let convDeferredBatches = [];
+    let deferredUserTurns = 0;
+    if (!headlessBackend && config.stopFallback === "smart") {
+      convDeferredBatches = listPendingBatchesSync(paths, project.key).filter(
+        (b) => b.conversationId === input.conversationId && !Number(b.dispatchedAt || 0),
+      );
+      deferredUserTurns = convDeferredBatches.reduce(
+        (sum, b) => sum + (b.turns || []).filter((t) => t.role === "user").length,
+        0,
+      );
+      if (!gate.run && (gate.reason === "accumulating" || gate.reason === "below_min_chars") && deferredUserTurns > 0) {
+        const currentUserTurns = pendingTurns.filter((t) => t.role === "user").length;
+        const smartBatchTurns = Math.max(1, Number(config.smartBatchTurns ?? 6));
+        const combinedChars =
+          pendingTurns.reduce((s, t) => s + String(t.content || "").length, 0) +
+          convDeferredBatches.reduce(
+            (s, b) => s + (b.turns || []).reduce((inner, t) => inner + String(t.content || "").length, 0),
+            0,
+          );
+        if (
+          currentUserTurns > 0 &&
+          currentUserTurns + deferredUserTurns >= smartBatchTurns &&
+          combinedChars >= Number(config.minChars || 120)
+        ) {
+          gate = { run: true, reason: "smart_batch_turns" };
+        }
+      }
+    }
 
     if (!gate.run) {
       const hasAnyUserTurn = pendingTurns.some((t) => t.role === "user");
@@ -358,7 +598,6 @@ export async function handleHookEvent(
     const allPendingTurns = [...sweptTurns, ...pendingTurns];
 
     // Route 1: Headless runner available (agy CLI, ConversationService env, or configured OpenAI-compat) -> silent detached worker
-    const headlessBackend = detectBackend(config, env);
     if (headlessBackend) {
       // Persist lastStep + redacted allPendingTurns + effectiveStepDelta BEFORE spawning so a lock_busy worker never drops turns.
       await atomicWriteJson(
@@ -397,13 +636,35 @@ export async function handleHookEvent(
       return {};
     }
 
-    // Route 2: AGY Desktop App native Agent Loop (zero external API keys) -> queue per-batch redacted turns & request Flash subagent
-    if (config.stopFallback) {
-      const { batchId } = await savePendingExtract(paths, project, {
-        conversationId: input.conversationId,
-        turns: allPendingTurns,
-        trigger: gate.reason,
-      });
+    // Route 2: AGY Desktop App native Agent Loop (zero external API keys) -> graded Stop fallback policy
+    const fallbackGate = shouldTriggerStopFallback({
+      triggerReason: gate.reason,
+      pendingTurns: allPendingTurns,
+      deferredUserTurns,
+      stepDelta: effectiveStepDelta,
+      config,
+      lastFallbackAt: Number(cursor.lastFallbackAt || 0),
+      now,
+    });
+    if (fallbackGate.run) {
+      const mergedTurns =
+        convDeferredBatches.length > 0
+          ? [...convDeferredBatches.flatMap((b) => b.turns || []), ...allPendingTurns]
+          : allPendingTurns;
+      const { batchId } = await savePendingExtract(
+        paths,
+        project,
+        {
+          conversationId: input.conversationId,
+          turns: mergedTurns,
+          trigger: fallbackGate.reason,
+          dispatchedAt: now,
+        },
+        config,
+      );
+      for (const absorbed of convDeferredBatches) {
+        await clearPendingExtract(paths, project.key, absorbed.batchId).catch(() => {});
+      }
       await atomicWriteJson(
         cursorFile,
         {
@@ -411,6 +672,7 @@ export async function handleHookEvent(
           projectKey: project.key,
           lastStep,
           lastStopAt: now,
+          lastFallbackAt: now,
           pendingStepDelta: 0,
           pendingTurns: [],
           updatedAt: now,
@@ -421,8 +683,10 @@ export async function handleHookEvent(
         projectKey: project.key,
         conversationId: input.conversationId,
         batchId,
-        trigger: gate.reason,
-        turnsQueued: allPendingTurns.length,
+        trigger: fallbackGate.reason,
+        fallbackMode: config.stopFallback,
+        turnsQueued: mergedTurns.length,
+        absorbedDeferredBatches: convDeferredBatches.length,
         sweptCount: sweptTurns.length,
         model: config.extractModel || "flash",
       });
@@ -430,19 +694,24 @@ export async function handleHookEvent(
         decision: "continue",
         reason: buildAppSubagentFallbackReason({
           project,
-          trigger: gate.reason,
+          trigger: fallbackGate.reason,
           model: config.extractModel || "flash",
           batchId,
         }),
       };
     }
 
-    // Fallback disabled: simply persist pending turns for manual /memory extraction
-    const { batchId } = await savePendingExtract(paths, project, {
-      conversationId: input.conversationId,
-      turns: allPendingTurns,
-      trigger: gate.reason,
-    });
+    // Fallback deferred/disabled: persist pending turns for SessionStart Pending Sync hint or manual /memory-sync
+    const { batchId } = await savePendingExtract(
+      paths,
+      project,
+      {
+        conversationId: input.conversationId,
+        turns: allPendingTurns,
+        trigger: gate.reason,
+      },
+      config,
+    );
     await atomicWriteJson(
       cursorFile,
       {
@@ -460,6 +729,8 @@ export async function handleHookEvent(
       projectKey: project.key,
       conversationId: input.conversationId,
       batchId,
+      fallbackMode: config.stopFallback,
+      fallbackSkipped: fallbackGate.reason,
       turnsQueued: allPendingTurns.length,
     });
     return {};

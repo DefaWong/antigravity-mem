@@ -7,8 +7,8 @@ import { fileURLToPath } from "node:url";
 
 import { loadConfig } from "./config.mjs";
 import { resolveProject } from "./project.mjs";
-import { detectRunners, selectBackend } from "./runner/index.mjs";
-import { listPendingBatchesSync, readMemorySnapshot } from "./store.mjs";
+import { resolveExtractionDiagnostics } from "./runner/index.mjs";
+import { listPendingBatchesSync, readMemorySnapshot, resolveUserFileForReadSync } from "./store.mjs";
 import { processStopJob, runAutoDreamForProject } from "./worker.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -109,8 +109,29 @@ async function cmdStatus(flags) {
   const pendingBatches = listPendingBatchesSync(paths, project.key);
   const pendingTurnsCount = pendingBatches.reduce((sum, b) => sum + (b.turns?.length || 0), 0);
   const linkInfo = inspectPluginLink();
-  const runners = detectRunners(config);
-  const selected = selectBackend(config);
+  const diag = resolveExtractionDiagnostics(config, paths);
+  const { extractionMode } = diag;
+  const warnings = [];
+  if (extractionMode === "manual-only" && pendingBatches.length > 0) {
+    warnings.push(
+      `${pendingBatches.length} pending batch(es) (${pendingTurnsCount} turns) queued while automatic extraction is off (manual-only).`,
+    );
+  } else if (pendingBatches.length >= 10) {
+    warnings.push(
+      `Large pending backlog: ${pendingBatches.length} batch(es) (${pendingTurnsCount} turns) waiting. Run /memory-sync.`,
+    );
+  }
+
+  if (diag.agyBypassed) {
+    const minsLeft = Math.max(1, Math.ceil(diag.agyCircuit.remainingMs / 60_000));
+    warnings.push(
+      `agy-cli temporarily bypassed (${minsLeft}m cooldown) and fell back to ${extractionMode}: ${diag.agyCircuit.reason || "runner failure"}`,
+    );
+  } else if (diag.agyCircuit?.open) {
+    warnings.push(
+      `agy-cli recorded a recent failure (not bypassed because backend is explicitly "${config.backend}"): ${diag.agyCircuit.reason || "runner failure"}`,
+    );
+  }
 
   const summary = {
     plugin: {
@@ -121,10 +142,25 @@ async function cmdStatus(flags) {
     dataDir: paths.dataDir,
     configFileExists: existsSync(paths.configFile),
     enabled: config.enabled,
+    extractionMode,
+    warnings,
     runner: {
       configured: config.backend,
-      selected: selected || "(none available in this shell)",
-      detected: runners,
+      hookHeadlessBackend: diag.hookHeadlessBackend,
+      ...(diag.agyCircuit?.open ? { agyCircuit: diag.agyCircuit, agyBypassed: diag.agyBypassed } : {}),
+      shellSelected: diag.shellBackend || "(none available in this shell)",
+      shellDetected: diag.shellRunners,
+      agyModel: config.agyModel || "(cli-default)",
+      agyEffort: config.agyEffort,
+      stopFallback: config.stopFallback,
+      stopFallbackCooldownMinutes: config.stopFallbackCooldownMinutes,
+      inlineSync: {
+        enabled: config.inlineSync?.enabled !== false,
+        nudgeMinInvocations: config.inlineSync?.nudgeMinInvocations ?? 8,
+        maxBatchesPerTurn: config.inlineSync?.maxBatchesPerTurn ?? 3,
+        maxChars: config.inlineSync?.maxChars ?? 3600,
+      },
+      pendingHintOnSessionStart: config.pendingHintOnSessionStart,
       extractModel: config.extractModel,
       dreamModel: config.dreamModel,
     },
@@ -142,6 +178,7 @@ async function cmdStatus(flags) {
       pendingBatchesCount: pendingBatches.length,
       pendingTurnsCount,
       lastExtractAt: snapshot.meta.lastExtractAt ? new Date(snapshot.meta.lastExtractAt).toISOString() : null,
+      lastMcpWriteAt: snapshot.meta.lastMcpWriteAt ? new Date(snapshot.meta.lastMcpWriteAt).toISOString() : null,
       lastDreamAt: snapshot.meta.lastDreamAt ? new Date(snapshot.meta.lastDreamAt).toISOString() : null,
     },
   };
@@ -154,7 +191,7 @@ async function cmdInspect(flags) {
   const project = resolveProject(flags.cwd || process.cwd());
   const snapshot = await readMemorySnapshot(paths, project);
 
-  console.log(`=== User Memory (${paths.userFile}) ===`);
+  console.log(`=== User Memory (${resolveUserFileForReadSync(paths) || paths.userFile}) ===`);
   console.log(snapshot.userMd.trim() || "(empty)");
   console.log(`\n=== Project Memory: ${project.key} (${snapshot.proj.memoryFile}) ===`);
   console.log(snapshot.memoryMd.trim() || "(empty)");
@@ -203,8 +240,7 @@ async function cmdExtract(flags) {
 function cmdDoctor() {
   const { config, paths } = loadConfig();
   const linkInfo = inspectPluginLink();
-  const runners = detectRunners(config);
-  const selected = selectBackend(config);
+  const diag = resolveExtractionDiagnostics(config, paths);
 
   let hooksValid = false;
   try {
@@ -223,7 +259,6 @@ function cmdDoctor() {
   }
 
   let recentLogs = [];
-  let lastHookEnvCaps = null;
   if (existsSync(paths.logFile)) {
     const lines = readFileSync(paths.logFile, "utf8").trim().split("\n").filter(Boolean);
     recentLogs = lines.slice(-15).map((line) => {
@@ -233,17 +268,6 @@ function cmdDoctor() {
         return { raw: line };
       }
     });
-    for (let i = lines.length - 1; i >= 0; i -= 1) {
-      try {
-        const entry = JSON.parse(lines[i]);
-        if (entry?.details?.envCaps) {
-          lastHookEnvCaps = { ts: entry.ts, component: entry.component, ...entry.details.envCaps };
-          break;
-        }
-      } catch {
-        // ignore
-      }
-    }
   }
 
   const report = {
@@ -252,9 +276,14 @@ function cmdDoctor() {
     hooksJsonValid: hooksValid,
     mcpConfigValid,
     dataDir: paths.dataDir,
+    extractionMode: diag.extractionMode,
+    hookHeadlessBackend: diag.hookHeadlessBackend,
+    ...(diag.agyCircuit?.open ? { agyCircuit: diag.agyCircuit, agyBypassed: diag.agyBypassed } : {}),
+    inlineSyncEnabled: config.inlineSync?.enabled !== false,
     appNativeSubagentFallback: config.stopFallback,
-    currentShellRunners: { selected, detected: runners },
-    lastObservedHookEnvCaps: lastHookEnvCaps,
+    pendingHintOnSessionStart: config.pendingHintOnSessionStart,
+    currentShellRunners: { selected: diag.shellBackend, detected: diag.shellRunners },
+    lastObservedHookEnvCaps: diag.lastHookEnvCaps,
     recentEvents: recentLogs.map((e) => ({
       ts: e.ts,
       level: e.level,
@@ -266,11 +295,25 @@ function cmdDoctor() {
 
   console.log(JSON.stringify(report, null, 2));
 
-  if (lastHookEnvCaps && !lastHookEnvCaps.hasLsAddress && !runners["agy-cli"] && !runners["openai-compat"]) {
+  if (diag.hookHeadlessBackend) {
     console.log(
-      config.stopFallback
-        ? "\n[OK] Running in Antigravity Desktop App native mode (zero external API keys): MCP `memory_write` + Stop Flash subagent fallback."
-        : "\n[NOTE] Running in manual/MCP-only mode (`stopFallback: false`). Enable `stopFallback: true`, install `agy` CLI, or configure `openaiCompat` for automatic extraction.",
+      `\n[OK] Running in silent headless background mode (\`headless:${diag.hookHeadlessBackend}\`): detached worker runs extraction + Auto Dream with zero chat interruption.`,
+    );
+  } else if (config.stopFallback !== "off") {
+    console.log(
+      `\n[OK] Running in opt-in Desktop subagent mode (\`desktop-subagent:${config.stopFallback}\`): Stop hook launches Flash subagent fallback when thresholds are met.`,
+    );
+  } else if (config.inlineSync?.enabled !== false) {
+    console.log(
+      "\n[OK] Running in zero-interruption Desktop inline mode (`desktop-inline`): in-turn anti-forget nudge + silent next-turn pending digest (install & sign in to `agy` CLI anytime to auto-upgrade to silent detached `headless:agy-cli`).",
+    );
+  } else if (config.pendingHintOnSessionStart) {
+    console.log(
+      '\n[OK] Running in SessionStart Pending Sync hint mode (`stopFallback: "off"`, `inlineSync.enabled: false`, `pendingHintOnSessionStart: true`).',
+    );
+  } else {
+    console.log(
+      '\n[NOTE] Running in manual/MCP-only mode. Enable `inlineSync`, install `agy` CLI, or configure `openaiCompat` for automatic extraction.',
     );
   }
 }
@@ -282,7 +325,7 @@ Commands:
   install [--force]                       Symlink plugin into ~/.gemini/config/plugins/antigravity-mem
   uninstall                               Remove plugin symlink (preserves ~/.antigravity-mem/)
   status [--cwd <dir>]                    Show plugin, backend, and project memory status
-  inspect [--cwd <dir>]                   Print user.md, project MEMORY.md, and topic list
+  inspect [--cwd <dir>]                   Print USER.md, project MEMORY.md, and topic list
   dream [--cwd <dir>]                     Run Auto Dream consolidation now
   extract --transcript <path> [--cwd ...] Run immediate extraction on a transcript
   doctor                                  Diagnose hooks, LS env visibility, runners, and recent logs

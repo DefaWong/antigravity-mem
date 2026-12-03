@@ -1070,14 +1070,17 @@ test("v0.4.1 desktop-inline mode: zero-interruption Stop, atomic inline-sync Pre
     assert.doesNotMatch(ssNoPendingMsg, /invoke_subagent/);
 
     // 1b. When a headless backend (e.g. agy-cli) is active, SessionStart suppresses Auto Dream subagent hints completely
+    //     and hands the due Dream to a background worker (stubbed here: a test must never launch the real one).
+    const ssHeadlessSpawned = [];
     const ssHeadless = await handleHookEvent(
       "session-start",
       { conversationId: "s-headless-1", cwd: repoDir },
-      { env, detectBackend: () => "agy-cli" },
+      { env, detectBackend: () => "agy-cli", spawnWorker: (_paths, payload) => ssHeadlessSpawned.push(payload) },
     );
     const ssHeadlessMsg = ssHeadless.injectSteps?.[0]?.systemMessage?.systemMessage || "";
     assert.doesNotMatch(ssHeadlessMsg, /Auto Dream/);
     assert.doesNotMatch(ssHeadlessMsg, /invoke_subagent/);
+    assert.deepEqual(ssHeadlessSpawned.map((p) => p.mode), ["dream"]);
 
     // 2. Stop hook queues a deep-work turn with secret & closing-tag payload silently (returns {}, zero interruption)
     const turn1Transcript = join(root, "conv_inline.jsonl");

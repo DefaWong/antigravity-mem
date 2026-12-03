@@ -354,7 +354,14 @@ export async function runAutoDreamForProject(
 
 export async function processStopJob(
   payload,
-  { config, paths, env = process.env, force = false, runModel = runExtractionModel } = {},
+  {
+    config,
+    paths,
+    env = process.env,
+    force = false,
+    runModel = runExtractionModel,
+    detectBackend = selectBackend,
+  } = {},
 ) {
   const logger = createLogger(paths.logFile, "worker:extract", { debug: config.debug });
   const transcriptPath = resolveFullTranscriptPath(payload?.transcriptPath || "");
@@ -442,7 +449,7 @@ export async function processStopJob(
     });
 
     const maybeHandoffToInline = async (backend, errMessage) => {
-      const remainingHeadless = selectBackend(config, env, paths);
+      const remainingHeadless = detectBackend(config, env, paths);
       if (remainingHeadless || config.inlineSync?.enabled === false) return null;
       const { batchId } = await savePendingExtract(
         paths,
@@ -589,7 +596,7 @@ export async function processStopJob(
 
 export async function processWorkerPayload(
   payload,
-  { config, paths, env = process.env, force = false, runModel = runExtractionModel } = {},
+  { config, paths, env = process.env, force = false, runModel = runExtractionModel, ...stopJobOptions } = {},
 ) {
   if (payload?.mode === "dream") {
     const project = resolveProject(payload.cwd, payload.workspacePaths);
@@ -602,7 +609,7 @@ export async function processWorkerPayload(
       runModel,
     });
   }
-  return processStopJob(payload, { config, paths, env, force, runModel });
+  return processStopJob(payload, { config, paths, env, force, runModel, ...stopJobOptions });
 }
 
 async function main() {

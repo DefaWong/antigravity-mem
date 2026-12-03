@@ -85,6 +85,9 @@ test("processStopJob batches regular turns, preserves explicit remember across f
         runModel: async () => {
           throw new Error("temporary network error");
         },
+        // A headless backend is still usable after one transient failure, so the turns stay queued for a retry
+        // (stated explicitly: the outcome must not depend on whether this machine happens to have `agy`).
+        detectBackend: () => "agy-cli",
       },
     );
     assert.equal(failRes.status, "failed");
@@ -628,6 +631,9 @@ test("v0.4.3 review regressions: locked runner-health updates, parse-failure cir
     assert.equal(healthAfter2.consecutiveFailures, 2, "concurrent failures must not overwrite each other's count");
     assert.equal(healthAfter2.open, true, "reaching 2 consecutive failures must open circuit");
 
+    // Models "agy is installed and only its circuit breaker decides" without probing this machine for a real binary.
+    const agyBehindCircuit = (_config, _env, p) => (getBackendCircuitState(p, "agy-cli").open ? null : "agy-cli");
+
     // 2. [P2] When circuit is ALREADY open before worker invokes runExtractionModel (no err.circuitOpened),
     //    processStopJob still hands turns off cleanly to .state/pending/!
     const transcript = join(root, "t_preopen.jsonl");
@@ -645,6 +651,7 @@ test("v0.4.3 review regressions: locked runner-health updates, parse-failure cir
         config: { ...config, backend: "auto", inlineSync: { ...config.inlineSync, enabled: true } },
         paths,
         env,
+        detectBackend: agyBehindCircuit,
         runModel: async () => {
           // Simulates runExtractionModel failing because selectBackend returned null (no err.circuitOpened property!)
           throw new Error("No extraction backend available");
@@ -670,14 +677,14 @@ test("v0.4.3 review regressions: locked runner-health updates, parse-failure cir
     const fakeInvalidRun = async () => ({ backend: "agy-cli", output: "NOT VALID JSON AT ALL" });
     const parseFail1 = await processStopJob(
       { conversationId: "conv-badjson", transcriptPath: transcriptBad, cwd: repoDir },
-      { config, paths, env, runModel: fakeInvalidRun },
+      { config, paths, env, runModel: fakeInvalidRun, detectBackend: agyBehindCircuit },
     );
     assert.equal(parseFail1.status, "parse_failed");
     assert.equal(getBackendCircuitState(paths, "agy-cli").consecutiveFailures, 1);
 
     const parseFail2 = await processStopJob(
       { conversationId: "conv-badjson", transcriptPath: transcriptBad, cwd: repoDir },
-      { config, paths, env, runModel: fakeInvalidRun },
+      { config, paths, env, runModel: fakeInvalidRun, detectBackend: agyBehindCircuit },
     );
     assert.equal(getBackendCircuitState(paths, "agy-cli").open, true, "2nd parse failure must open circuit");
     assert.equal(parseFail2.status, "handed_off_to_inline", "opening circuit on parse failure must hand off to inline");

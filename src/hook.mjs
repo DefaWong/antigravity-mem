@@ -147,8 +147,9 @@ export async function handleHookEvent(
 
     let pendingHint;
     if (inlineEnabled) {
-      // Whenever inlineSync is enabled (either active desktop-inline or draining pre-agy leftovers in headless mode),
-      // PreInvocation silently handles pending batches in-turn instead of spawning a SessionStart subagent.
+      // Whenever inlineSync is enabled, pending batches never need a SessionStart subagent: in desktop-inline mode
+      // PreInvocation folds them into the next user turn, and in headless mode the background worker picks them up
+      // alongside its next extraction.
       const batches = listPendingBatchesSync(paths, project.key);
       const turnsCount = batches.reduce((sum, b) => sum + (Array.isArray(b.turns) ? b.turns.length : 0), 0);
       pendingHint = {
@@ -259,7 +260,7 @@ export async function handleHookEvent(
     const wantsNudgeCheck = inlineActive && invocationNum >= nudgeMinInvocations;
 
     let latestUser = null;
-    if (wantsRecall || wantsNotices || inlineEnabled) {
+    if (wantsRecall || wantsNotices || inlineActive) {
       latestUser = latestUserInputStep(
         readTranscriptTailSync(input.transcriptPath, Number(recallCfg.transcriptTailBytes) || undefined),
       );
@@ -307,7 +308,9 @@ export async function handleHookEvent(
           }
         }
 
-        if (inlineEnabled) {
+        // Only when no headless backend is available: with one, the background worker digests queued batches
+        // itself, so they are never pushed into the user's turn for the main model to deal with.
+        if (inlineActive) {
           const inlineClaim = await claimInlinePendingBatches(paths, project, config);
           if (inlineClaim.claimed.length > 0) {
             const syncBlock = buildInlineSyncBlock(project, inlineClaim.claimed, {

@@ -1313,6 +1313,28 @@ test("v0.4.1 desktop-inline mode: zero-interruption Stop, atomic inline-sync Pre
       1,
       "an explicit remember request queues even when the turn was nudged",
     );
+
+    // 8. With a headless backend the queue is left for the background worker: nothing is injected into the user's
+    //    turn, although the very same request without a backend does get the inline-sync block.
+    const freshAsk = join(root, "conv_fresh_ask.jsonl");
+    writeFileSync(
+      freshAsk,
+      step(0, { source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\nRename the helper\n</USER_REQUEST>" }),
+    );
+    const claimedBefore = listPendingBatchesSync(paths, project.key).filter((b) => b.inlineClaimedAt).length;
+    const preHeadless = await handleHookEvent(
+      "pre-invocation",
+      { conversationId: "conv-fresh-headless", cwd: repoDir, invocationNum: 0, transcriptPath: freshAsk },
+      { env, detectBackend: () => "agy-cli" },
+    );
+    assert.doesNotMatch(preHeadless.injectSteps?.[0]?.systemMessage?.systemMessage || "", /kind="inline-sync"/);
+    assert.equal(listPendingBatchesSync(paths, project.key).filter((b) => b.inlineClaimedAt).length, claimedBefore);
+    const preInline = await handleHookEvent(
+      "pre-invocation",
+      { conversationId: "conv-fresh-inline", cwd: repoDir, invocationNum: 0, transcriptPath: freshAsk },
+      { env, detectBackend: () => null },
+    );
+    assert.match(preInline.injectSteps?.[0]?.systemMessage?.systemMessage || "", /kind="inline-sync"/);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

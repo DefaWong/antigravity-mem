@@ -10,6 +10,16 @@ const SAFE_TOPIC_NAME = /^[a-z0-9][a-z0-9_-]{0,47}\.md$/;
 const SAFE_BATCH_ID = /^[a-zA-Z0-9._-]{1,100}$/;
 const IN_FLIGHT_PENDING_GRACE_MS = 30 * 60_000;
 
+/** A batch an agent is working on right now: freshly dispatched to a Stop-fallback subagent or freshly claimed inline. */
+function isPendingBatchInFlight(batch, now, inlineGraceMs) {
+  const dispatchedAt = Number(batch?.dispatchedAt || 0);
+  const inlineClaimedAt = Number(batch?.inlineClaimedAt || 0);
+  return (
+    (dispatchedAt > 0 && now - dispatchedAt < IN_FLIGHT_PENDING_GRACE_MS) ||
+    (inlineClaimedAt > 0 && inlineGraceMs > 0 && now - inlineClaimedAt < inlineGraceMs)
+  );
+}
+
 /** A batch that has been handed to an agent at some point (inline-sync injection or Stop-fallback dispatch). */
 function wasPendingBatchHandedToAgent(batch) {
   return Number(batch?.inlineClaimedAt || 0) > 0 || Number(batch?.dispatchedAt || 0) > 0;
@@ -670,14 +680,7 @@ export async function prunePendingBatches(
     const maxAgeMs = Math.max(1, Number(pendingMaxAgeDays || 14)) * 86_400_000;
     const maxCount = Math.max(1, Number(pendingMaxBatches || 30));
     const inlineGraceMs = Math.max(60_000, Number(inlineSync?.retryCooldownMinutes ?? 10) * 60_000);
-    const isInFlight = (b) => {
-      const dispatchedAt = Number(b?.dispatchedAt || 0);
-      const inlineClaimedAt = Number(b?.inlineClaimedAt || 0);
-      return (
-        (dispatchedAt > 0 && now - dispatchedAt < IN_FLIGHT_PENDING_GRACE_MS) ||
-        (inlineClaimedAt > 0 && now - inlineClaimedAt < inlineGraceMs)
-      );
-    };
+    const isInFlight = (b) => isPendingBatchInFlight(b, now, inlineGraceMs);
     const toRemove = new Set();
 
     for (const b of batches) {
@@ -942,6 +945,30 @@ export async function clearPendingForAgent(
 }
 
 /**
+ * Pick whole pending batches (oldest first, up to roughly `maxChars` of turn text) for a background extraction run
+ * to fold in, so a backlog is digested by the headless worker instead of being injected into the user's turns.
+ * Batches an agent is working on right now are left alone. Read-only: the caller persists the returned turns
+ * first and then clears `batchIds`.
+ */
+export function selectPendingBatchesForBackground(
+  paths,
+  projectKey,
+  config = {},
+  { maxChars = 24_000, now = Date.now() } = {},
+) {
+  const retryCooldownMs = Math.max(0, Number(config?.inlineSync?.retryCooldownMinutes ?? 10)) * 60_000;
+  const picked = [];
+  let used = 0;
+  for (const batch of listPendingBatchesSync(paths, projectKey)) {
+    if (used >= maxChars) break;
+    if (isPendingBatchInFlight(batch, now, retryCooldownMs)) continue;
+    picked.push(batch);
+    used += batch.turns.reduce((sum, t) => sum + Math.min(4000, String(t?.content || "").length) + 20, 0);
+  }
+  return { batchIds: picked.map((b) => b.batchId), turns: picked.flatMap((b) => b.turns) };
+}
+
+/**
  * Atomically claim up to `inlineSync.maxBatchesPerTurn` unclaimed pending batches for silent in-turn
  * digestion on the next user request, preventing concurrent conversations from double-injecting the
  * same batch and spacing retries when a previous turn skipped clearing.
@@ -974,13 +1001,7 @@ export async function claimInlinePendingBatches(paths, project, config = {}, now
         }
 
         const retryCooldownMs = Math.max(0, Number(inlineCfg.retryCooldownMinutes ?? 10)) * 60_000;
-        const eligible = batches.filter((b) => {
-          const dispatchedAt = Number(b?.dispatchedAt || 0);
-          if (dispatchedAt > 0 && now - dispatchedAt < IN_FLIGHT_PENDING_GRACE_MS) return false;
-          const inlineClaimedAt = Number(b?.inlineClaimedAt || 0);
-          if (inlineClaimedAt > 0 && retryCooldownMs > 0 && now - inlineClaimedAt < retryCooldownMs) return false;
-          return true;
-        });
+        const eligible = batches.filter((b) => !isPendingBatchInFlight(b, now, retryCooldownMs));
 
         if (eligible.length === 0) {
           return { claimed: [], remainingCount: batches.length, totalCount: batches.length, reason: "retry_cooldown" };

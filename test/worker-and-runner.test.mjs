@@ -25,7 +25,7 @@ import { resolveProject } from "../src/project.mjs";
 import { findAgyBinary, resolveAgyCliModel, runViaAgyCli } from "../src/runner/agy-cli.mjs";
 import { runViaConversationApi } from "../src/runner/conversation-api.mjs";
 import { getBackendCircuitState, recordRunnerOutcome, resolveExtractionDiagnostics } from "../src/runner/index.mjs";
-import { getProjectPaths, listPendingBatchesSync, readJsonSync } from "../src/store.mjs";
+import { getProjectPaths, listPendingBatchesSync, readJsonSync, savePendingExtract } from "../src/store.mjs";
 import { cursorPathFor, processStopJob, processWorkerPayload, runAutoDreamForProject } from "../src/worker.mjs";
 
 const step = (index, fields) => `${JSON.stringify({ step_index: index, status: "DONE", ...fields })}\n`;
@@ -858,6 +858,76 @@ test("a Stop that lands while a worker's model call is in flight is kept, queued
     const cursor = readJsonSync(cursorPathFor(paths, "conv-race"), {});
     assert.equal(cursor.lastStep, 3, "worker 1 must not roll the cursor back to its own starting step");
     assert.deepEqual(cursor.pendingTurns, []);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("queued pending batches ride along with the next background extraction and survive a failed run", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agy-worker-backlog-"));
+  try {
+    const dataDir = join(root, "data");
+    const repoDir = join(root, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    const env = { ANTIGRAVITY_MEM_DATA_DIR: dataDir };
+    const { config, paths } = loadConfig(env);
+    const project = resolveProject(repoDir);
+
+    const backlog = await savePendingExtract(paths, project, {
+      conversationId: "conv-older",
+      trigger: "deep_work_turn",
+      turns: [{ role: "user", stepIndex: 0, content: "Backlog: the staging database host is pg-staging-2." }],
+    });
+    // A batch the main agent was handed a moment ago is still its to finish.
+    const inFlight = await savePendingExtract(paths, project, {
+      conversationId: "conv-inline",
+      trigger: "deep_work_turn",
+      turns: [{ role: "user", stepIndex: 0, content: "In flight: being handled inline right now." }],
+    });
+    writeFileSync(
+      inFlight.path,
+      JSON.stringify({ ...JSON.parse(readFileSync(inFlight.path, "utf8")), inlineClaimedAt: Date.now() }),
+    );
+
+    const transcript = join(root, "transcript_full.jsonl");
+    writeFileSync(
+      transcript,
+      step(0, { source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\n记住：CI 用 pnpm 9。\n</USER_REQUEST>" }) +
+        step(1, { source: "MODEL", type: "PLANNER_RESPONSE", content: "好的。" }),
+    );
+    const job = { conversationId: "conv-now", transcriptPath: transcript, cwd: repoDir };
+    const options = { config, paths, env, detectBackend: () => "agy-cli" };
+
+    // The run fails: the adopted turns must already be safe in the cursor, not lost with their batch file.
+    const failed = await processStopJob(job, {
+      ...options,
+      runModel: async () => {
+        throw new Error("temporary network error");
+      },
+    });
+    assert.equal(failed.status, "failed");
+    assert.deepEqual(
+      listPendingBatchesSync(paths, project.key).map((b) => b.batchId),
+      [inFlight.batchId],
+      "the adopted batch leaves the queue; the in-flight one is left alone",
+    );
+    const afterFailure = readJsonSync(cursorPathFor(paths, "conv-now"), {});
+    assert.ok(afterFailure.pendingTurns.some((t) => /pg-staging-2/.test(t.content)));
+
+    let prompt = "";
+    const ok = await processStopJob(job, {
+      ...options,
+      runModel: async (args) => {
+        prompt = args.prompt;
+        return { backend: "mock", output: '{"noop": true, "reason": "nothing durable"}' };
+      },
+    });
+    assert.equal(ok.status, "completed");
+    assert.match(prompt, /pnpm 9/);
+    assert.match(prompt, /pg-staging-2/, "the backlog is digested by the background run");
+    assert.doesNotMatch(prompt, /being handled inline/);
+    assert.deepEqual(readJsonSync(cursorPathFor(paths, "conv-now"), {}).pendingTurns, []);
+    assert.deepEqual(listPendingBatchesSync(paths, project.key).map((b) => b.batchId), [inFlight.batchId]);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -9,12 +9,13 @@ import { isInternalInvocation } from "./internal-guard.mjs";
 import { withLock } from "./lock.mjs";
 import { createLogger } from "./logger.mjs";
 import { isExcludedWorkspace, resolveProject } from "./project.mjs";
-import { buildDreamPrompt, buildExtractPromptWithMeta, parseJsonResponse } from "./prompts.mjs";
+import { MAX_TRANSCRIPT_CHARS, buildDreamPrompt, buildExtractPromptWithMeta, parseJsonResponse } from "./prompts.mjs";
 import { redactSecrets } from "./redact.mjs";
 import { recordRunnerOutcome, runExtractionModel, selectBackend } from "./runner/index.mjs";
 import {
   applyMemoryPatch,
   atomicWriteJson,
+  clearPendingExtract,
   createDreamSnapshot,
   markDreamCompleted,
   readJsonSync,
@@ -22,6 +23,7 @@ import {
   recordBackgroundSaveNotice,
   recordSessionActivity,
   savePendingExtract,
+  selectPendingBatchesForBackground,
 } from "./store.mjs";
 import { extractIncrementalTurns, readOpeningUserPromptSync, resolveFullTranscriptPath } from "./transcript.mjs";
 
@@ -436,12 +438,12 @@ export async function processStopJob(
       content: redactSecrets(String(t.content || "")),
       capturedAt: now,
     }));
-    const pendingTurns = [...(Array.isArray(cursor.pendingTurns) ? cursor.pendingTurns : []), ...stampedNew];
+    let pendingTurns = [...(Array.isArray(cursor.pendingTurns) ? cursor.pendingTurns : []), ...stampedNew];
     // Every pending turn this run knows about; anything else that shows up on disk came from a later Stop hook.
     const known = new Set(pendingTurns.map(turnKey));
     const saveCursor = (data) => writeCursor(paths, cursorFile, data, known);
 
-    const updatedCursor = {
+    let updatedCursor = {
       ...cursor,
       conversationId,
       projectKey: project.key,
@@ -469,6 +471,33 @@ export async function processStopJob(
         reason: gate.reason,
       });
       return { status: "deferred", reason: gate.reason, pendingCount: pendingTurns.length };
+    }
+
+    // Queued pending batches (left over from before a headless backend existed, or handed off while its circuit
+    // was open) ride along with this background run instead of being injected into the user's next turns.
+    // The turns are persisted in the cursor before their batch files are removed, so a failed run retries them.
+    const usedChars = pendingTurns.reduce((sum, t) => sum + Math.min(4000, String(t.content || "").length) + 20, 0);
+    const backlog = selectPendingBatchesForBackground(paths, project.key, config, {
+      maxChars: MAX_TRANSCRIPT_CHARS - usedChars,
+      now,
+    });
+    if (backlog.turns.length > 0) {
+      const adopted = backlog.turns.map((t) => ({
+        role: t.role,
+        stepIndex: t.stepIndex,
+        content: redactSecrets(String(t.content || "")),
+        capturedAt: now,
+      }));
+      pendingTurns = [...pendingTurns, ...adopted];
+      updatedCursor = { ...updatedCursor, pendingTurns };
+      await saveCursor(updatedCursor);
+      await clearPendingExtract(paths, project.key, backlog.batchIds).catch(() => {});
+      await logger.info("extract_adopted_pending", {
+        projectKey: project.key,
+        conversationId,
+        batchIds: backlog.batchIds,
+        turns: adopted.length,
+      });
     }
 
     const snapshot = await readMemorySnapshot(paths, project);

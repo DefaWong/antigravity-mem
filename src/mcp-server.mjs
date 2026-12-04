@@ -26,7 +26,6 @@ import {
   createDreamSnapshot,
   getProjectPaths,
   isDreamDueSync,
-  isPendingHintDueSync,
   listPendingBatchesSync,
   markDreamCompleted,
   migrateLegacyUserFile,
@@ -40,7 +39,7 @@ import {
   searchMemories,
 } from "./store.mjs";
 
-const SERVER_INFO = { name: "antigravity-mem", version: "0.4.4" };
+const SERVER_INFO = { name: "antigravity-mem", version: "0.5.0" };
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 
 export const TOOL_DEFINITIONS = [
@@ -153,7 +152,7 @@ export const TOOL_DEFINITIONS = [
         clearPending: {
           type: "boolean",
           description:
-            "If true, clear queued pending batches after saving: the ones named by batchId/batchIds, or, when no id is given, only batches that were already handed to you (never ones you have not seen).",
+            "If true, clear the pending batches named by batchId/batchIds after saving (requires explicit batchId/batchIds so uninspected batches are never dropped).",
         },
         batchId: {
           type: "string",
@@ -183,7 +182,7 @@ export const TOOL_DEFINITIONS = [
           type: "string",
           enum: ["user", "project", "topic", "pending"],
           description:
-            "Target to delete from ('topic' with no matchText deletes the whole topic file; 'pending' clears queued extraction batches: the ones named by batchId/batchIds, or with no id only batches already handed to you).",
+            "Target to delete from ('topic' with no matchText deletes the whole topic file; 'pending' clears the batches named by batchId/batchIds, or all batches when all=true).",
         },
         topic: {
           type: "string",
@@ -247,7 +246,6 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
     const batches = listPendingBatchesSync(paths, project.key);
     const pendingTurnsCount = batches.reduce((sum, b) => sum + (Array.isArray(b.turns) ? b.turns.length : 0), 0);
     const dreamDue = isDreamDueSync(paths, project, config);
-    const pendingHint = isPendingHintDueSync(paths, project, config);
     const includeRecentLogs = args?.includeRecentLogs !== false;
     let recentEvents = [];
     if (includeRecentLogs && existsSync(paths.logFile)) {
@@ -268,23 +266,32 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
     const diag = resolveExtractionDiagnostics(config, paths, env);
     const { extractionMode } = diag;
     const warnings = [];
-    if (extractionMode === "manual-only" && batches.length > 0) {
+    if (!diag.hookHeadlessBackend && batches.length > 0) {
       warnings.push(
-        `${batches.length} pending batch(es) (${pendingTurnsCount} turns) queued while automatic extraction is off (manual-only: inlineSync is disabled, stopFallback is "off", and pendingHintOnSessionStart is false). Run /memory-sync or enable inlineSync.`,
+        `Pending backlog: ${batches.length} batch(es) (${pendingTurnsCount} turns) waiting with no active Sidecar backend. Run /memory-sync to drain them before automatic pruning.`,
       );
     } else if (batches.length >= 10) {
       warnings.push(
         `Large pending backlog: ${batches.length} batch(es) (${pendingTurnsCount} turns) waiting. Run /memory-sync to drain them.`,
       );
     }
-    if (diag.agyBypassed) {
-      const minsLeft = Math.max(1, Math.ceil(diag.agyCircuit.remainingMs / 60_000));
+    if (diag.legacyRemovedBackend) {
       warnings.push(
-        `agy-cli temporarily bypassed (${minsLeft}m cooldown) and fell back to ${extractionMode}: ${diag.agyCircuit.reason || "runner failure"}`,
+        `Configured backend "${diag.legacyRemovedBackend}" was removed in v0.5.0; remove "backend" (or set "auto") to use the built-in Sidecar worker.`,
       );
-    } else if (diag.agyCircuit?.open) {
+    }
+    if (diag.sidecarBypassed) {
+      const minsLeft = Math.max(1, Math.ceil(diag.runnerCircuit.remainingMs / 60_000));
       warnings.push(
-        `agy-cli recorded a recent failure (not bypassed because backend is explicitly "${config.backend}"): ${diag.agyCircuit.reason || "runner failure"}`,
+        `Sidecar ConversationService temporarily bypassed (${minsLeft}m cooldown) and fell back to ${extractionMode}: ${diag.runnerCircuit.reason || "runner failure"}`,
+      );
+    } else if (diag.runnerCircuit?.open) {
+      const minsLeft = Math.max(1, Math.ceil(diag.runnerCircuit.remainingMs / 60_000));
+      const isAuto = config.backend === "auto" || Boolean(diag.legacyRemovedBackend);
+      warnings.push(
+        isAuto
+          ? `ConversationService circuit breaker is open (${minsLeft}m cooldown): ${diag.runnerCircuit.reason || "runner failure"}`
+          : `ConversationService recorded a recent failure (not bypassed because backend is explicitly "${config.backend}"): ${diag.runnerCircuit.reason || "runner failure"}`,
       );
     }
     return {
@@ -292,26 +299,26 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       healthy: true,
       extractionMode,
       hookHeadlessBackend: diag.hookHeadlessBackend,
-      ...(diag.agyCircuit?.open ? { agyCircuit: diag.agyCircuit, agyBypassed: diag.agyBypassed } : {}),
+      sidecar: {
+        alive: diag.sidecarState.alive,
+        pid: diag.sidecarState.pid || null,
+        startedAt: diag.sidecarState.startedAt ? new Date(diag.sidecarState.startedAt).toISOString() : null,
+        updatedAt: diag.sidecarState.updatedAt ? new Date(diag.sidecarState.updatedAt).toISOString() : null,
+        version: diag.sidecarState.version || null,
+      },
+      ...(diag.runnerCircuit?.open
+        ? { runnerCircuit: diag.runnerCircuit, sidecarBypassed: diag.sidecarBypassed }
+        : {}),
       warnings,
       dataDir: paths.dataDir,
       configFileExists: existsSync(paths.configFile),
       settings: {
         enabled: config.enabled,
+        backend: config.backend,
         extractModel: config.extractModel,
         dreamModel: config.dreamModel,
-        agyModel: config.agyModel || "(cli-default)",
-        agyEffort: config.agyEffort,
-        stopFallback: config.stopFallback,
-        stopFallbackCooldownMinutes: config.stopFallbackCooldownMinutes,
-        inlineSync: {
-          enabled: config.inlineSync?.enabled !== false,
-          nudgeMinInvocations: config.inlineSync?.nudgeMinInvocations ?? 8,
-          maxBatchesPerTurn: config.inlineSync?.maxBatchesPerTurn ?? 3,
-          maxChars: config.inlineSync?.maxChars ?? 3600,
-        },
-        pendingHintOnSessionStart: config.pendingHintOnSessionStart,
         batchTurns: config.batchTurns,
+        notifyBackgroundSaves: config.notifyBackgroundSaves === true,
         dreamThreshold: `${config.dreamMinSessions} sessions & ${config.dreamMinHours}h`,
       },
       userFile: resolveUserFileForReadSync(paths) || paths.userFile,
@@ -326,7 +333,6 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
         topics: Object.keys(snapshot.topics),
         sessionsSinceDream: snapshot.meta.sessionsSinceDream || 0,
         dreamDue,
-        pendingHintDue: pendingHint.due,
         pendingBatchesCount: batches.length,
         pendingTurnsCount,
         lastExtractAt: snapshot.meta.lastExtractAt ? new Date(snapshot.meta.lastExtractAt).toISOString() : null,
@@ -515,17 +521,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
     }
 
     const batchId = typeof clearTarget === "string" ? clearTarget : "";
-    // clearPending with no ids only covers batches already handed to an agent (never ones nobody has looked at).
-    const handedOnly = Boolean(args?.clearPending) && clearTarget === "";
-    const batchIdList = Array.isArray(clearTarget)
-      ? clearTarget
-      : batchId
-        ? [batchId]
-        : handedOnly
-          ? listPendingBatchesSync(paths, project.key)
-              .filter((b) => b.inlineClaimedAt || b.dispatchedAt)
-              .map((b) => b.batchId)
-          : [];
+    const batchIdList = Array.isArray(clearTarget) ? clearTarget : batchId ? [batchId] : [];
     // Collect all unique source conversationIds from every targeted pending batch
     // so multi-batch `batchIds` drains still count all contributing sessions toward Auto Dream.
     const pendingConversationIds = [];
@@ -542,10 +538,10 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       batchId: args?.batchId,
       batchIds: args?.batchIds,
     });
-    if (cleared && cleared.scope === "handed" && cleared.clearedBatchIds.length === 0 && cleared.pendingRemaining > 0) {
+    if (cleared && cleared.scope === "none" && cleared.pendingRemaining > 0) {
       governanceHint = [
         governanceHint,
-        `clearPending=true cleared nothing: no batchId/batchIds were given and none of the ${cleared.pendingRemaining} queued batch(es) had been handed to you. Pass the batchIds you actually processed (see memory_read(scope="pending")).`,
+        `clearPending=true cleared nothing: no batchId/batchIds were given (${cleared.pendingRemaining} queued batch(es) remain). Pass the batchIds you actually processed (see memory_read(scope="pending")).`,
       ]
         .filter(Boolean)
         .join(" ");
@@ -560,14 +556,15 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       ...(Array.isArray(clearTarget) ? { batchIds: clearTarget } : {}),
     });
 
+    const clearedPending = Boolean(cleared && cleared.clearedBatchIds.length > 0);
     return {
       ok: true,
       scope,
       mode,
       path: writtenPath,
-      clearedPending: Boolean(args?.clearPending),
-      ...(batchId && args?.clearPending ? { batchId } : {}),
-      ...(Array.isArray(clearTarget) && args?.clearPending ? { batchIds: clearTarget } : {}),
+      clearedPending,
+      ...(batchId && clearedPending ? { batchId } : {}),
+      ...(Array.isArray(clearTarget) && clearedPending ? { batchIds: clearTarget } : {}),
       ...(cleared ? { clearedBatchIds: cleared.clearedBatchIds, pendingRemaining: cleared.pendingRemaining } : {}),
       ...(governanceHint ? { hint: governanceHint } : {}),
     };
@@ -588,8 +585,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
         ...(batchId ? { batchId } : {}),
         ...(Array.isArray(clearTarget) ? { batchIds: clearTarget } : {}),
       });
-      const nothingHanded =
-        cleared.scope === "handed" && cleared.clearedBatchIds.length === 0 && cleared.pendingRemaining > 0;
+      const nothingCleared = cleared.scope === "none" && cleared.pendingRemaining > 0;
       return {
         ok: true,
         scope: "pending",
@@ -598,9 +594,9 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
         ...(Array.isArray(clearTarget) ? { batchIds: clearTarget } : {}),
         clearedBatchIds: cleared.clearedBatchIds,
         pendingRemaining: cleared.pendingRemaining,
-        ...(nothingHanded
+        ...(nothingCleared
           ? {
-              hint: `Nothing was cleared: no batchId/batchIds were given and none of the ${cleared.pendingRemaining} queued batch(es) had been handed to you. Pass the batchIds you processed, or all=true to discard the whole queue.`,
+              hint: `Nothing was cleared: no batchId/batchIds were given (${cleared.pendingRemaining} queued batch(es) remain). Pass the batchIds you processed, or all=true to discard the whole queue.`,
             }
           : {}),
       };

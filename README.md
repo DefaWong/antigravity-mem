@@ -2,24 +2,24 @@
 
 Lightweight, local-first, zero-dependency Markdown auto-memory & Auto Dream plugin for **Google Antigravity** — inspired by Claude Code Auto Memory + Auto Dream, with Codex v2 anti-overgeneralization discipline.
 
-- **Zero external API keys & zero external databases** — **automatic dual-mode compatibility**:
-  - When a usable **`agy` CLI** is detected locally (`which agy`, `~/.local/bin/agy`, `/opt/homebrew/bin/agy`, or `~/.antigravity-mem/bin/agy`), automatically runs in **100% silent `headless:agy-cli` mode** (detached background extraction + automatic Auto Dream + instant temp-session cleanup via `agy conversations clean --yes <id>`, sharing Antigravity's native keyring login with 0 chat interruption and 0 session residue)
-  - When `agy` CLI is absent or temporarily unavailable/unauthenticated (automatic circuit-breaker handoff), seamlessly falls back to **zero-interruption `desktop-inline` mode** (no post-turn continuations, no noisy subagent popups)
+- **Zero external API keys, zero CLI setup, zero external databases** — powered by a built-in **Antigravity Sidecar Worker** (`sidecars/worker/`):
+  - Auto-starts automatically alongside the plugin in **Antigravity Desktop App** (`headless:sidecar` mode), reusing the host Language Server's `ConversationService` (`flash` / `flash_lite`) with fast silent background extraction (typically a few seconds), automatic Auto Dream consolidation, zero chat interruption, and instant temp-session cleanup (`DeleteConversation`, zero residue)
+  - When the Sidecar is not running (e.g. Antigravity CLI/IDE or during a temporary circuit-breaker cooldown), seamlessly degrades to zero-interruption **`pending-queue`** mode: `Stop` quietly queues redacted turns into `.state/pending/` (auto-digested on the next Sidecar run, or manually via `/memory-sync`)
 - **Zero npm dependencies** (pure Node.js ESM `.mjs`, Node 20+)
 - **Plain Markdown source of truth** under `~/.antigravity-mem/` (Obsidian / VS Code / Git friendly)
-- **Hook + Rules + Scoped Local MCP**:
-  - `SessionStart`: instant local injection of `USER.md` + `MEMORY.md` index (deduplicating already-indexed topics) + non-intrusive `Auto Dream Ready` note (or opt-in maintenance hints when `inlineSync` is disabled)
-  - `PreInvocation`: per-turn **relevant topic recall** — on each new user request, a zero-model lexical ranker (identifier tokens + CJK bigrams with compound-phrase awareness, normalized BM25, relevance floor) injects up to 3 matching `topics/*.md` sections with staleness notes, never repeating a section within a conversation; plus **zero-interruption inline sync** (desktop-inline mode only: silently folds any missed pending batches into the next user turn, atomically claimed with retry cooldown; with a headless backend the background worker digests queued batches alongside its next extraction instead), **in-turn anti-forget nudge** (once per deep multi-step turn before the final reply; a turn that was nudged is not queued again merely for being deep), and post-compaction index re-injection
+- **Sidecar + Hooks + Rules + Scoped Local MCP**:
+  - `sidecars/worker`: lightweight background daemon holding `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` strictly in memory (never written to disk), publishing a secret-free liveness heartbeat to `.state/sidecar.json` and draining `.state/jobs/` via `fs.watch` + fallback polling with dead-PID crash recovery
+  - `SessionStart`: instant local injection of `USER.md` + `MEMORY.md` index (deduplicating already-indexed topics); automatically dispatches silent Auto Dream when due in `headless:sidecar` mode (or attaches a non-intrusive `Auto Dream Ready` note when offline)
+  - `PreInvocation`: per-turn **relevant topic recall** — on each new user request, a zero-model lexical ranker (identifier tokens + CJK bigrams with compound-phrase awareness, normalized BM25, relevance floor) injects up to 3 matching `topics/*.md` sections with staleness notes, never repeating a section within a conversation; plus post-compaction index re-injection and optional one-time background save notices (`notifyBackgroundSaves`, off by default)
   - `rules/AGENTS.md`: teaches the agent when to recall topics on demand, when to proactively persist durable memory (infra, build/release/deploy workflows, debugging pitfalls, architecture & user-confirmed UX conventions, and follow-up revisions), and how to write bilingual descriptions for reliable recall
-  - `mcp_config.json` (`src/mcp-server.mjs`): zero-dependency Stdio MCP server strictly scoped to `~/.antigravity-mem/` (`memory_read`, `memory_search`, `memory_write`, `memory_delete`, `memory_status`, `memory_dream_snapshot`) with automatic secret redaction, multi-batch `batchIds` clearing (a bare `clearPending=true` only clears batches already handed to the agent; discarding the whole queue takes `memory_delete(scope="pending", all=true)`), append-governance hints, and extraction backlog warnings
+  - `mcp_config.json` (`src/mcp-server.mjs`): zero-dependency Stdio MCP server strictly scoped to `~/.antigravity-mem/` (`memory_read`, `memory_search`, `memory_write`, `memory_delete`, `memory_status`, `memory_dream_snapshot`) with automatic secret redaction, explicit `batchId`/`batchIds` pending clearing, governance hints, and backlog warnings
   - Extraction input includes a condensed **tool-activity digest** (commands + exit codes + short output excerpts, including completed background tasks, file paths touched, and answers to agent questions) so infra access, working commands, and failure→fix pitfalls that only appear in tool calls are captured
-  - Silent headless background saves (extraction / Auto Dream) queue a one-time notice that the next user turn surfaces, so the user learns what was written and can correct it
-  - `Stop`: zero-interruption by default — checks fine-grained `memory_write` coverage (user-only writes and mid-turn writes followed by further work don't drop project extraction); dispatches silent detached `agy -p` / `conversation-api` / `openai-compat` when available, or in Desktop App quietly queues redacted pending batches for next-turn `inlineSync` (returning `{}` with zero interruption; optional `stopFallback`: `"off" | "explicit" | "smart" | "always"`, default `"off"`) with automatic TTL/count hygiene
+  - `Stop`: zero-interruption — checks fine-grained `memory_write` coverage (user-only writes and mid-turn writes followed by further work don't drop project extraction); enqueues silent jobs to the Sidecar when active, or quietly saves redacted pending batches into `.state/pending/` with automatic TTL/count hygiene
 
 ## Slash Commands
 
 - `/memory` — Inspect, search, remember, or forget stored memories (also auto-invocable by the agent)
-- `/memory-status` — One-call plugin health, extraction mode, backlog warnings, memory file stats, pending queue count, Auto Dream readiness, and recent logs
+- `/memory-status` — One-call plugin health, Sidecar status, extraction mode, backlog warnings, memory file stats, pending queue count, Auto Dream readiness, and recent logs
 - `/memory-sync` — Extract durable memories from queued pending turns and clear processed batches
 - `/memory-dream` — Run Auto Dream consolidation with automatic rollback snapshot backup
 
@@ -35,7 +35,7 @@ Override with `ANTIGRAVITY_MEM_DATA_DIR`.
 │   ├── MEMORY.md                    # Short always-relevant facts + auto-generated "## Topic Index"; injected at SessionStart (<= 200 lines / 20KB)
 │   ├── .project.json                # Metadata & Auto Dream counters
 │   └── topics/*.md                  # One focused subject per file, each with a one-line `description` in frontmatter
-└── .state/                          # Cursors, pending queues, locks, internal session guard, logs, pre-Dream snapshots
+└── .state/                          # Sidecar heartbeat & jobs queue, cursors, pending queue, locks, internal session guard, logs, pre-Dream snapshots
 ```
 
 ### Memory model
@@ -82,31 +82,13 @@ No configuration is needed out of the box. Override any defaults if desired:
 {
   "extractModel": "flash",
   "dreamModel": "flash",
-  "agyModel": "",
-  "agyEffort": "low",
-  "stopFallback": "off",
-  "inlineSync": {
-    "enabled": true,
-    "nudgeMinInvocations": 8,
-    "maxBatchesPerTurn": 3,
-    "maxChars": 3600,
-    "cooldownMinutes": 0,
-    "retryCooldownMinutes": 10
-  },
-  "stopFallbackCooldownMinutes": 20,
-  "smartDeepWorkSteps": 18,
-  "smartBatchTurns": 6,
-  "pendingHintOnSessionStart": true,
-  "pendingHintMinBatches": 3,
-  "pendingHintCooldownHours": 4,
-  "pendingMaxAgeDays": 14,
-  "pendingMaxBatches": 30,
-  "dreamHintOnSessionStart": true,
   "batchTurns": 4,
+  "deepWorkSteps": 10,
+  "dreamEnabled": true,
   "dreamMinHours": 24,
   "dreamMinSessions": 5,
   "extractToolActivity": true,
-  "notifyBackgroundSaves": true,
+  "notifyBackgroundSaves": false,
   "recall": { "enabled": true, "maxItems": 3, "maxItemChars": 1500, "maxTotalChars": 4500, "minScore": 1.0 }
 }
 ```

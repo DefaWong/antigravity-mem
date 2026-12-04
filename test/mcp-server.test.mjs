@@ -258,11 +258,6 @@ test("MCP memory_write avoids cross-conversation attribution, separates lastMcpW
     const repoDir = join(root, "repo");
     mkdirSync(dataDir, { recursive: true });
     mkdirSync(repoDir, { recursive: true });
-    // Pin backend to unconfigured openai-compat so host `agy` CLI installation never affects this test.
-    writeFileSync(
-      join(dataDir, "config.json"),
-      JSON.stringify({ backend: "openai-compat", stopFallback: "off", pendingHintOnSessionStart: true }),
-    );
 
     const env = { ANTIGRAVITY_MEM_DATA_DIR: dataDir };
     const paths = getPaths(dataDir);
@@ -331,43 +326,38 @@ test("MCP memory_write avoids cross-conversation attribution, separates lastMcpW
     assert.match(bloatWrite.hint, /Keep descriptions under 100 chars/);
     assert.match(bloatWrite.hint, /> 100/);
 
-    // Default Desktop config (stopFallback="off", inlineSync.enabled=true) reports extractionMode "desktop-inline"
-    const inlineStatus = await callTool("memory_status", { cwd: repoDir });
-    assert.equal(inlineStatus.version, "0.4.4");
-    assert.equal(inlineStatus.extractionMode, "desktop-inline");
-    assert.equal(inlineStatus.settings.inlineSync.enabled, true);
-    assert.equal(inlineStatus.warnings.length, 0);
-    assert.equal(inlineStatus.project.lastExtractAt, null);
-    assert.ok(inlineStatus.project.lastMcpWriteAt);
+    // Without an active Sidecar heartbeat, default config reports extractionMode "pending-queue"
+    // and warns immediately when any pending batch is waiting (so CLI/IDE users never lose backlog silently).
+    const pendingStatus = await callTool("memory_status", { cwd: repoDir });
+    assert.equal(pendingStatus.version, "0.5.0");
+    assert.equal(pendingStatus.extractionMode, "pending-queue");
+    assert.equal(pendingStatus.sidecar.alive, false);
+    assert.equal(pendingStatus.settings.notifyBackgroundSaves, false);
+    assert.equal(pendingStatus.warnings.length, 1);
+    assert.match(pendingStatus.warnings[0], /Pending backlog: 1 batch\(es\).*\/memory-sync/);
+    assert.equal(pendingStatus.project.lastExtractAt, null);
+    assert.ok(pendingStatus.project.lastMcpWriteAt);
 
-    // With inlineSync disabled, stopFallback="off", and pendingHintOnSessionStart=true, extractionMode is "session-start-hint"
+    // When a live Sidecar heartbeat is present, memory_status reports extractionMode "headless:sidecar"
+    // and small pending queues do not emit the offline backlog warning (Sidecar drains them automatically).
+    mkdirSync(paths.stateDir, { recursive: true });
     writeFileSync(
-      join(dataDir, "config.json"),
-      JSON.stringify({
-        backend: "openai-compat",
-        stopFallback: "off",
-        inlineSync: { enabled: false },
-        pendingHintOnSessionStart: true,
-      }),
+      paths.sidecarStateFile,
+      JSON.stringify({ pid: process.pid, startedAt: Date.now(), updatedAt: Date.now(), ready: true, version: "0.5.0" }),
     );
-    const hintStatus = await callTool("memory_status", { cwd: repoDir });
-    assert.equal(hintStatus.extractionMode, "session-start-hint");
-    assert.equal(hintStatus.warnings.length, 0);
-
-    // Turning off pendingHintOnSessionStart as well enters true manual-only mode and surfaces backlog warning
-    writeFileSync(
-      join(dataDir, "config.json"),
-      JSON.stringify({
-        backend: "openai-compat",
-        stopFallback: "off",
-        inlineSync: { enabled: false },
-        pendingHintOnSessionStart: false,
-      }),
-    );
-    const manualStatus = await callTool("memory_status", { cwd: repoDir });
-    assert.equal(manualStatus.extractionMode, "manual-only");
-    assert.equal(manualStatus.warnings.length, 1);
-    assert.match(manualStatus.warnings[0], /manual-only/);
+    const sidecarStatus = await callTool("memory_status", { cwd: repoDir });
+    assert.equal(sidecarStatus.extractionMode, "headless:sidecar");
+    assert.equal(sidecarStatus.hookHeadlessBackend, "sidecar");
+    assert.equal(sidecarStatus.sidecar.alive, true);
+    assert.equal(sidecarStatus.sidecar.pid, process.pid);
+    assert.equal(sidecarStatus.warnings.length, 0);
+    // Removed legacy backends ("agy-cli" / "openai-compat") degrade to auto (still using Sidecar) with a migration warning
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ backend: "agy-cli" }));
+    const legacyStatus = await callTool("memory_status", { cwd: repoDir });
+    assert.equal(legacyStatus.extractionMode, "headless:sidecar");
+    assert.ok(legacyStatus.warnings.some((w) => /agy-cli.*removed in v0\.5\.0/.test(w)));
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ backend: "auto" }));
+    rmSync(paths.sidecarStateFile, { force: true });
 
     // Batch-scoped multi-ID clearing via batchIds (empty array is a safe no-op; named IDs leave others intact)
     const extra1 = await savePendingExtract(paths, project, {
@@ -432,16 +422,17 @@ test("MCP memory_write avoids cross-conversation attribution, separates lastMcpW
     assert.ok(metaAfterMulti.countedSessions.includes("conv-b2"), "multi-batch clear must count conv-b2");
     assert.equal(metaAfterMulti.sessionsSinceDream, 2);
 
-    // [P3] Explicit backend="agy-cli" with open circuit must NOT report "fell back to headless:agy-cli"
-    writeFileSync(
-      join(dataDir, "config.json"),
-      JSON.stringify({ backend: "agy-cli", stopFallback: "off", inlineSync: { enabled: true } }),
-    );
+    // Explicit backend="sidecar" with open circuit must NOT report "fell back to ..."
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ backend: "sidecar" }));
     mkdirSync(paths.stateDir, { recursive: true });
+    writeFileSync(
+      paths.sidecarStateFile,
+      JSON.stringify({ pid: process.pid, startedAt: Date.now(), updatedAt: Date.now(), ready: true, version: "0.5.0" }),
+    );
     writeFileSync(
       paths.runnerHealthFile,
       JSON.stringify({
-        "agy-cli": {
+        "conversation-api": {
           consecutiveFailures: 2,
           lastFailedAt: Date.now(),
           lastError: "transient err",
@@ -451,19 +442,18 @@ test("MCP memory_write avoids cross-conversation attribution, separates lastMcpW
         },
       }),
     );
-    const explicitAgyStatus = await callTool("memory_status", { cwd: repoDir });
-    assert.equal(explicitAgyStatus.agyBypassed, false);
+    const explicitSidecarStatus = await callTool("memory_status", { cwd: repoDir });
+    assert.equal(explicitSidecarStatus.sidecarBypassed, false);
     assert.ok(
-      !explicitAgyStatus.warnings.some((w) => /fell back to/.test(w)),
-      `explicit backend=agy-cli must not claim fallback: ${explicitAgyStatus.warnings}`,
+      !explicitSidecarStatus.warnings.some((w) => /fell back to/.test(w)),
+      `explicit backend=sidecar must not claim fallback: ${explicitSidecarStatus.warnings}`,
     );
+    rmSync(paths.sidecarStateFile, { force: true });
+    rmSync(paths.runnerHealthFile, { force: true });
 
     // Positive hook envCaps evidence (hasLsAddress + hasCsrfToken) reports headless:conversation-api even when MCP env lacks them,
-    // while `internal_skipped` events from CLI subprocesses must NOT overwrite host Desktop envCaps.
-    writeFileSync(
-      join(dataDir, "config.json"),
-      JSON.stringify({ backend: "conversation-api", stopFallback: "off", pendingHintOnSessionStart: false }),
-    );
+    // while `internal_skipped` events must NOT overwrite host Desktop envCaps.
+    writeFileSync(join(dataDir, "config.json"), JSON.stringify({ backend: "conversation-api" }));
     mkdirSync(paths.logsDir, { recursive: true });
     writeFileSync(
       paths.logFile,
@@ -501,8 +491,8 @@ test("MCP memory_write avoids cross-conversation attribution, separates lastMcpW
     assert.equal(lsStatus.extractionMode, "headless:conversation-api");
     assert.equal(lsStatus.hookHeadlessBackend, "conversation-api");
 
-    // A bare clearPending=true / memory_delete(scope="pending") with no ids only clears batches that were already
-    // handed to an agent; batches nobody has looked at survive unless the whole queue is discarded with all=true.
+    // A bare clearPending=true / memory_delete(scope="pending") with no ids never drops unseen batches;
+    // explicit batchId/batchIds or all=true is required.
     const wiped = await callTool("memory_delete", { scope: "pending", all: true, cwd: repoDir });
     assert.equal(wiped.pendingRemaining, 0);
     const unseen = await savePendingExtract(paths, project, {
@@ -510,29 +500,18 @@ test("MCP memory_write avoids cross-conversation attribution, separates lastMcpW
       trigger: "deep_work_turn",
       turns: [{ role: "user", stepIndex: 0, content: "never shown to any agent" }],
     });
-    const handed = await savePendingExtract(paths, project, {
-      conversationId: "conv-handed",
-      trigger: "deep_work_turn",
-      turns: [{ role: "user", stepIndex: 0, content: "shown to the agent via inline sync" }],
-    });
-    writeFileSync(
-      handed.path,
-      JSON.stringify({ ...JSON.parse(readFileSync(handed.path, "utf8")), inlineClaimedAt: Date.now() }),
-    );
 
     const bareClear = { scope: "topic", topic: "deploy.md", mode: "append", cwd: repoDir, clearPending: true };
     const bareWrite = await callTool("memory_write", { ...bareClear, content: "- bare clearPending" });
-    assert.deepEqual(bareWrite.clearedBatchIds, [handed.batchId]);
+    assert.equal(bareWrite.clearedPending, false);
+    assert.deepEqual(bareWrite.clearedBatchIds, []);
     assert.equal(bareWrite.pendingRemaining, 1);
+    assert.match(bareWrite.hint, /cleared nothing/);
     assert.deepEqual(
       (await callTool("memory_read", { scope: "pending", cwd: repoDir })).batchIds,
       [unseen.batchId],
-      "a bare clearPending=true must never drop a batch that was not handed to an agent",
+      "a bare clearPending=true must never drop batches without explicit ids",
     );
-
-    const bareWriteAgain = await callTool("memory_write", { ...bareClear, content: "- bare clearPending again" });
-    assert.deepEqual(bareWriteAgain.clearedBatchIds, []);
-    assert.match(bareWriteAgain.hint, /cleared nothing/);
 
     const bareDelete = await callTool("memory_delete", { scope: "pending", cwd: repoDir });
     assert.deepEqual(bareDelete.clearedBatchIds, []);

@@ -4,19 +4,21 @@ import { mkdir, readFile, rm } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
-import { loadConfig, normalizeStopFallback } from "./config.mjs";
+import { loadConfig } from "./config.mjs";
 import { isInternalInvocation } from "./internal-guard.mjs";
 import { withLock } from "./lock.mjs";
 import { createLogger } from "./logger.mjs";
 import { isExcludedWorkspace, resolveProject } from "./project.mjs";
 import { MAX_TRANSCRIPT_CHARS, buildDreamPrompt, buildExtractPromptWithMeta, parseJsonResponse } from "./prompts.mjs";
 import { redactSecrets } from "./redact.mjs";
-import { recordRunnerOutcome, runExtractionModel, selectBackend } from "./runner/index.mjs";
+import { isAbortError, recordRunnerOutcome, runExtractionModel, selectBackend } from "./runner/index.mjs";
 import {
   applyMemoryPatch,
   atomicWriteJson,
   clearPendingExtract,
+  consumePendingTurns,
   createDreamSnapshot,
+  listPendingBatchesSync,
   markDreamCompleted,
   readJsonSync,
   readMemorySnapshot,
@@ -42,14 +44,7 @@ export function cursorPathFor(paths, conversationId) {
 }
 
 // The PreInvocation/Stop hooks own these cursor fields and may update them while a worker's model call is in flight.
-const HOOK_OWNED_CURSOR_FIELDS = [
-  "lastCheckpoint",
-  "lastRecallStep",
-  "lastNudgeUserStep",
-  "nudgedUserStep",
-  "recalledIds",
-  "lastFallbackAt",
-];
+const HOOK_OWNED_CURSOR_FIELDS = ["lastCheckpoint", "lastRecallStep", "recalledIds"];
 
 const turnKey = (t) => `${t?.role}\u0000${t?.stepIndex}\u0000${t?.content}`;
 
@@ -118,119 +113,6 @@ export function shouldTriggerExtraction({
     return { run: true, reason: "idle_flush" };
   }
   return { run: false, reason: "accumulating" };
-}
-
-const MILESTONE_CMD_RE =
-  /\b(?:ssh|scp|rsync|docker(?:\s+compose)?|kubectl|helm|terraform|release\.sh|publish|deploy|build_dmg|pkgbuild|productbuild|cargo\s+build\s+--release)\b/i;
-
-const TRIVIAL_READONLY_CMDS = new Set([
-  "ls",
-  "cat",
-  "head",
-  "tail",
-  "grep",
-  "rg",
-  "find",
-  "ps",
-  "pwd",
-  "echo",
-  "which",
-  "true",
-  "wc",
-  "stat",
-  "git:status",
-  "git:diff",
-  "git:log",
-  "git:branch",
-]);
-
-function commandSignature(commandLine) {
-  let cmd = String(commandLine || "").trim();
-  // Walk to the last chained segment after `&&` / `;` when prefixed with `cd ...`, `export ...`, or `set ...`.
-  const parts = cmd.split(/\s*(?:&&|;)\s*/).filter(Boolean);
-  let chosen = parts[0] || cmd;
-  for (const part of parts) {
-    if (/^(?:cd|export|set|unset|source|\.)\b/.test(part)) continue;
-    chosen = part;
-    break;
-  }
-  const tokens = chosen
-    .replace(/^(?:(?:[A-Za-z_][A-Za-z0-9_]*=\S+|sudo|env|npx|bunx)\s+)+/, "")
-    .trim()
-    .split(/\s+/)
-    .filter(Boolean);
-  if (tokens.length === 0) return "";
-  const bin = tokens[0].replace(/^.*\//, "").toLowerCase();
-  if (bin === "git" && tokens[1]) return `git:${tokens[1].toLowerCase()}`;
-  return bin;
-}
-
-/**
- * Detect high-value operational tool activity:
- * - A verified infra/release/deploy/packaging command (`→ exit 0`), OR
- * - A chronological failure -> fix sequence for the same non-trivial tool/command.
- */
-export function hasMilestoneToolSignal(turns) {
-  const failedCmds = new Set();
-  for (const t of turns || []) {
-    if (t.role !== "tool") continue;
-    for (const line of String(t.content || "").split("\n")) {
-      if (!line.startsWith("$ ")) continue;
-      const body = line.slice(2);
-      const exitMatch = body.match(/\s+→ exit (-?\d+)$/);
-      if (!exitMatch) continue;
-      const code = Number(exitMatch[1]);
-      const cmdPart = body.slice(0, exitMatch.index);
-      const sig = commandSignature(cmdPart);
-      if (code !== 0) {
-        if (sig && !TRIVIAL_READONLY_CMDS.has(sig)) failedCmds.add(sig);
-      } else {
-        if (MILESTONE_CMD_RE.test(cmdPart)) return true;
-        if (sig && failedCmds.has(sig)) return true;
-      }
-    }
-  }
-  return false;
-}
-
-/**
- * Decide whether Desktop `Stop` hook should request a non-blocking continuation Flash subagent
- * according to the graded `stopFallback` policy ("off" | "explicit" | "smart" | "always").
- */
-export function shouldTriggerStopFallback({
-  triggerReason,
-  pendingTurns,
-  deferredUserTurns = 0,
-  stepDelta = 0,
-  config,
-  lastFallbackAt = 0,
-  now = Date.now(),
-}) {
-  const mode = normalizeStopFallback(config?.stopFallback);
-  if (mode === "off") return { run: false, reason: "fallback_off" };
-  if (triggerReason === "explicit_remember_intent") {
-    return { run: true, reason: "explicit_remember_intent" };
-  }
-  if (mode === "explicit") return { run: false, reason: "fallback_explicit_only" };
-  if (mode === "always") return { run: true, reason: triggerReason || "fallback_always" };
-
-  const cooldownMs = Math.max(0, Number(config?.stopFallbackCooldownMinutes ?? 20)) * 60_000;
-  if (lastFallbackAt > 0 && cooldownMs > 0 && now - Number(lastFallbackAt) < cooldownMs) {
-    return { run: false, reason: "fallback_cooldown" };
-  }
-
-  const userTurns =
-    (pendingTurns || []).filter((t) => t.role === "user").length + Math.max(0, Number(deferredUserTurns || 0));
-  const smartBatchTurns = Math.max(1, Number(config?.smartBatchTurns ?? 6));
-  const smartDeepWorkSteps = Math.max(1, Number(config?.smartDeepWorkSteps ?? 18));
-  const deepWorkSteps = Math.max(1, Number(config?.deepWorkSteps ?? 10));
-
-  if (userTurns >= smartBatchTurns) return { run: true, reason: "smart_batch_turns" };
-  if (Number(stepDelta || 0) >= smartDeepWorkSteps) return { run: true, reason: "smart_deep_work" };
-  if (Number(stepDelta || 0) >= deepWorkSteps && hasMilestoneToolSignal(pendingTurns)) {
-    return { run: true, reason: "smart_milestone_tool" };
-  }
-  return { run: false, reason: "smart_below_milestone" };
 }
 
 /**
@@ -302,7 +184,7 @@ export function shouldTriggerDream({ snapshot, config, force = false, now = Date
 
 export async function runAutoDreamForProject(
   project,
-  { config, paths, env = process.env, sourceTranscriptPath = "", force = false, runModel = runExtractionModel } = {},
+  { config, paths, env = process.env, sourceTranscriptPath = "", force = false, runModel = runExtractionModel, signal = null } = {},
 ) {
   const logger = createLogger(paths.logFile, "worker:dream", { debug: config.debug });
 
@@ -332,6 +214,7 @@ export async function runAutoDreamForProject(
       sourceTranscriptPath,
       env,
       logger,
+      signal,
     });
 
     let patch;
@@ -356,7 +239,7 @@ export async function runAutoDreamForProject(
     }
 
     await markDreamCompleted(paths, project);
-    if (config.notifyBackgroundSaves !== false && applied) {
+    if (config.notifyBackgroundSaves === true && applied) {
       await recordBackgroundSaveNotice(paths, project, { kind: "dream", reason: patch.reason, applied, snapshotDir });
     }
 
@@ -387,6 +270,7 @@ export async function processStopJob(
     force = false,
     runModel = runExtractionModel,
     detectBackend = selectBackend,
+    signal = null,
     // A worker queued behind another one waits for it to finish (one model call) instead of giving up after 3s,
     // so a turn that ended while the previous extraction was still running is extracted right afterwards.
     lockWaitMs = Number(config?.runnerTimeoutMs || 90_000) + 15_000,
@@ -473,13 +357,11 @@ export async function processStopJob(
       return { status: "deferred", reason: gate.reason, pendingCount: pendingTurns.length };
     }
 
-    // Queued pending batches (left over from before a headless backend existed, or handed off while its circuit
-    // was open) ride along with this background run instead of being injected into the user's next turns.
-    // The turns are persisted in the cursor before their batch files are removed, so a failed run retries them.
+    // Queued pending batches (accumulated while the Sidecar was offline or its circuit was open)
+    // ride along with this background run and are persisted in the cursor before removal so retries are safe.
     const usedChars = pendingTurns.reduce((sum, t) => sum + Math.min(4000, String(t.content || "").length) + 20, 0);
     const backlog = selectPendingBatchesForBackground(paths, project.key, config, {
       maxChars: MAX_TRANSCRIPT_CHARS - usedChars,
-      now,
     });
     if (backlog.turns.length > 0) {
       const adopted = backlog.turns.map((t) => ({
@@ -507,9 +389,9 @@ export async function processStopJob(
       turns: pendingTurns,
     });
 
-    const maybeHandoffToInline = async (backend, errMessage) => {
+    const maybeQueuePendingFallback = async (backend, errMessage, errMeta = {}) => {
       const remainingHeadless = detectBackend(config, env, paths);
-      if (remainingHeadless || config.inlineSync?.enabled === false) return null;
+      if (remainingHeadless) return null;
       const { batchId } = await savePendingExtract(
         paths,
         project,
@@ -517,7 +399,7 @@ export async function processStopJob(
         config,
       );
       await saveCursor({ ...updatedCursor, pendingTurns: [], pendingStepDelta: 0 });
-      await logger.warn("extract_handed_off_to_inline", {
+      await logger.warn("extract_queued_pending_fallback", {
         projectKey: project.key,
         conversationId,
         backend: backend || "",
@@ -526,10 +408,12 @@ export async function processStopJob(
         error: errMessage,
       });
       return {
-        status: "handed_off_to_inline",
+        status: "queued_pending_fallback",
         backend: backend || "",
         batchId,
         error: errMessage,
+        authFailure: Boolean(errMeta.authFailure),
+        connectionFailure: Boolean(errMeta.connectionFailure),
       };
     };
 
@@ -543,11 +427,17 @@ export async function processStopJob(
         sourceTranscriptPath: transcriptPath,
         env,
         logger,
+        signal,
       });
     } catch (err) {
+      if (isAbortError(err, signal)) {
+        await saveCursor(updatedCursor);
+        throw err;
+      }
       const errMessage = err?.message || String(err);
-      const handedOff = await maybeHandoffToInline(err?.backend || "", errMessage);
-      if (handedOff) return handedOff;
+      const errMeta = { authFailure: Boolean(err?.authFailure), connectionFailure: Boolean(err?.connectionFailure) };
+      const queued = await maybeQueuePendingFallback(err?.backend || "", errMessage, errMeta);
+      if (queued) return queued;
       // Preserve redacted pendingTurns and cursor progress so a later Stop retries cleanly.
       await saveCursor(updatedCursor);
       await logger.error("extract_runner_failed", err, {
@@ -555,7 +445,7 @@ export async function processStopJob(
         conversationId,
         pendingCount: pendingTurns.length,
       });
-      return { status: "failed", error: errMessage };
+      return { status: "failed", error: errMessage, ...errMeta };
     }
 
     let patch;
@@ -564,8 +454,8 @@ export async function processStopJob(
     } catch (err) {
       const errMessage = err?.message || String(err);
       await recordRunnerOutcome(paths, result.backend, { ok: false, error: `parse failed: ${errMessage}` });
-      const handedOff = await maybeHandoffToInline(result.backend, errMessage);
-      if (handedOff) return handedOff;
+      const queued = await maybeQueuePendingFallback(result.backend, errMessage);
+      if (queued) return queued;
       await saveCursor(updatedCursor);
       await logger.error("extract_parse_failed", err, { projectKey: project.key, conversationId });
       return { status: "parse_failed", error: errMessage };
@@ -603,7 +493,7 @@ export async function processStopJob(
     });
 
     await recordSessionActivity(paths, project, conversationId, { extracted: true });
-    if (config.notifyBackgroundSaves !== false && applied) {
+    if (config.notifyBackgroundSaves === true && applied) {
       await recordBackgroundSaveNotice(paths, project, { kind: "extract", reason: patch.reason, applied });
     }
 
@@ -640,7 +530,7 @@ export async function processStopJob(
   }
 
   // Chain into Auto Dream check outside the extract lock (Dream acquires its own worker lock).
-  if (locked.value?.shouldCheckDream) {
+  if (locked.value?.shouldCheckDream && !signal?.aborted) {
     await runAutoDreamForProject(project, {
       config,
       paths,
@@ -648,7 +538,198 @@ export async function processStopJob(
       sourceTranscriptPath: transcriptPath,
       force: false,
       runModel,
-    }).catch((err) => logger.error("dream_chain_failed", err, { projectKey: project.key }));
+      signal,
+    }).catch((err) => {
+      if (!isAbortError(err, signal)) {
+        return logger.error("dream_chain_failed", err, { projectKey: project.key });
+      }
+      return undefined;
+    });
+  }
+
+  return locked.value;
+}
+
+const MAX_PENDING_DRAIN_WAVES = 5;
+
+/**
+ * Actively drain queued `.state/pending/<projectKey>/` batches without requiring a Stop turn to pass the
+ * extraction gate (e.g. triggered on SessionStart or after MCP writes so backlog never stalls Auto Dream).
+ * Pending batch files stay on disk until the model call and patch application both succeed.
+ */
+export async function processPendingBacklogJob(
+  payload,
+  {
+    config,
+    paths,
+    env = process.env,
+    runModel = runExtractionModel,
+    signal = null,
+    lockWaitMs = Number(config?.runnerTimeoutMs || 90_000) + 15_000,
+  } = {},
+) {
+  const logger = createLogger(paths.logFile, "worker:drain-pending", { debug: config.debug });
+  const project = resolveProject(payload?.cwd, payload?.workspacePaths);
+  if (isExcludedWorkspace(project, config.excludePaths)) {
+    return { status: "skipped", reason: "excluded_workspace" };
+  }
+
+  const runLocked = async () => {
+    let batchesDrained = 0;
+    let turnsProcessed = 0;
+    let lastBackend = "";
+
+    for (let wave = 0; wave < MAX_PENDING_DRAIN_WAVES; wave += 1) {
+      if (signal?.aborted) {
+        const err = new Error("Pending backlog drain aborted");
+        err.name = "AbortError";
+        throw err;
+      }
+
+      const backlog = selectPendingBatchesForBackground(paths, project.key, config, {
+        maxChars: MAX_TRANSCRIPT_CHARS,
+      });
+      if (backlog.batchIds.length === 0) break;
+
+      const now = Date.now();
+      const turns = backlog.turns.map((t) => ({
+        role: t.role,
+        stepIndex: t.stepIndex,
+        content: redactSecrets(String(t.content || "")),
+        capturedAt: now,
+      }));
+      const snapshot = await readMemorySnapshot(paths, project);
+      const { prompt, includedCount } = buildExtractPromptWithMeta({
+        project,
+        snapshot,
+        turns,
+      });
+
+      let result;
+      try {
+        result = await runModel({
+          prompt,
+          model: config.extractModel || "flash",
+          config,
+          paths,
+          sourceTranscriptPath: payload?.transcriptPath || "",
+          env,
+          logger,
+          signal,
+        });
+      } catch (err) {
+        if (isAbortError(err, signal)) throw err;
+        const errMessage = err?.message || String(err);
+        await logger.error("pending_drain_runner_failed", err, {
+          projectKey: project.key,
+          batchIds: backlog.batchIds,
+        });
+        return {
+          status: "failed",
+          error: errMessage,
+          authFailure: Boolean(err?.authFailure),
+          connectionFailure: Boolean(err?.connectionFailure),
+          batchesDrained,
+          turnsProcessed,
+        };
+      }
+
+      let patch;
+      try {
+        patch = parseJsonResponse(result.output, { additiveOnly: true });
+      } catch (err) {
+        const errMessage = err?.message || String(err);
+        await recordRunnerOutcome(paths, result.backend, { ok: false, error: `parse failed: ${errMessage}` });
+        await logger.error("pending_drain_parse_failed", err, {
+          projectKey: project.key,
+          batchIds: backlog.batchIds,
+        });
+        return { status: "parse_failed", error: errMessage, batchesDrained, turnsProcessed };
+      }
+
+      await recordRunnerOutcome(paths, result.backend, { ok: true });
+
+      let applied = null;
+      if (!patch.noop) {
+        applied = await applyMemoryPatch(paths, project, patch, { expectedMtimes: snapshot.fileMtimes });
+        if (applied.conflicts.length > 0) {
+          await logger.warn("pending_drain_conflict_retry_later", {
+            projectKey: project.key,
+            batchIds: backlog.batchIds,
+            conflicts: applied.conflicts,
+          });
+          return {
+            status: "conflict",
+            backend: result.backend,
+            conflicts: applied.conflicts,
+            batchesDrained,
+            turnsProcessed,
+          };
+        }
+      }
+
+      const consumed = await consumePendingTurns(paths, project.key, backlog.batches, includedCount);
+      const convIds =
+        consumed.conversationIds.length > 0
+          ? consumed.conversationIds
+          : backlog.conversationIds.length > 0
+            ? backlog.conversationIds
+            : [payload?.conversationId || "pending-drain"];
+      for (const cid of convIds) {
+        await recordSessionActivity(paths, project, cid, { extracted: true });
+      }
+      if (config.notifyBackgroundSaves === true && applied) {
+        await recordBackgroundSaveNotice(paths, project, { kind: "extract", reason: patch.reason, applied });
+      }
+
+      batchesDrained += consumed.clearedBatchIds.length;
+      turnsProcessed += includedCount;
+      lastBackend = result.backend;
+    }
+
+    if (turnsProcessed === 0) {
+      return { status: "skipped", reason: "no_pending_batches" };
+    }
+
+    const remainingBatches = listPendingBatchesSync(paths, project.key).length;
+    await logger.info("pending_drain_completed", {
+      projectKey: project.key,
+      backend: lastBackend,
+      batchesDrained,
+      turnsProcessed,
+      remainingBatches,
+    });
+    return {
+      status: "completed",
+      backend: lastBackend,
+      batchesDrained,
+      turnsProcessed,
+      remainingBatches,
+      shouldCheckDream: remainingBatches === 0,
+    };
+  };
+
+  const locked = await withLock(paths.locksDir, `worker-${project.key}`, runLocked, { waitMs: lockWaitMs });
+  if (!locked.acquired) {
+    await logger.warn("pending_drain_lock_busy", { projectKey: project.key });
+    return { status: "lock_busy" };
+  }
+
+  if (locked.value?.shouldCheckDream && !signal?.aborted) {
+    await runAutoDreamForProject(project, {
+      config,
+      paths,
+      env,
+      sourceTranscriptPath: payload?.transcriptPath || "",
+      force: false,
+      runModel,
+      signal,
+    }).catch((err) => {
+      if (!isAbortError(err, signal)) {
+        return logger.error("dream_chain_failed", err, { projectKey: project.key });
+      }
+      return undefined;
+    });
   }
 
   return locked.value;
@@ -656,8 +737,9 @@ export async function processStopJob(
 
 export async function processWorkerPayload(
   payload,
-  { config, paths, env = process.env, force = false, runModel = runExtractionModel, ...stopJobOptions } = {},
+  { config, paths, env = process.env, force = false, runModel = runExtractionModel, signal = null, ...stopJobOptions } = {},
 ) {
+  const effectiveForce = Boolean(force || payload?.force);
   if (payload?.mode === "dream") {
     const project = resolveProject(payload.cwd, payload.workspacePaths);
     return runAutoDreamForProject(project, {
@@ -665,11 +747,22 @@ export async function processWorkerPayload(
       paths,
       env,
       sourceTranscriptPath: payload.transcriptPath || "",
-      force,
+      force: effectiveForce,
       runModel,
+      signal,
     });
   }
-  return processStopJob(payload, { config, paths, env, force, runModel, ...stopJobOptions });
+  if (payload?.mode === "drain-pending") {
+    return processPendingBacklogJob(payload, {
+      config,
+      paths,
+      env,
+      runModel,
+      signal,
+      ...stopJobOptions,
+    });
+  }
+  return processStopJob(payload, { config, paths, env, force: effectiveForce, runModel, signal, ...stopJobOptions });
 }
 
 async function main() {

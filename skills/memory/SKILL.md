@@ -18,8 +18,8 @@ Always pass the active workspace path as `cwd`:
 - `memory_status(cwd)` — complete one-call status & diagnostics (health, settings, file paths, line counts, topics, pending turns, Auto Dream readiness, and recent hook/MCP logs).
 - `memory_read(scope="user" | "project" | "topic" | "pending", topic?, batchId?, cwd)` — read stored Markdown or queued pending turns.
 - `memory_search(query, cwd, includeAllProjects?, limit?)` — fast local keyword search across memories.
-- `memory_write(scope="user" | "project" | "topic", content, topic?, description?, mode="write" | "append", cwd, clearPending?, batchId?, batchIds?)` — atomic secret-redacted write. `clearPending=true` clears the named `batchId`/`batchIds`; with no id it only clears batches that were already handed to you. For `scope="topic"`, pass a one-line `description`; the `## Topic Index` in `MEMORY.md` is regenerated from topic descriptions automatically.
-- `memory_delete(scope="user" | "project" | "topic" | "pending", topic?, matchText?, batchId?, batchIds?, all?, cwd)` — delete a topic file, clear pending batches (named ids, or with no id only those already handed to you; `all=true` discards the whole queue and is only for an explicit user request), or remove matching lines.
+- `memory_write(scope="user" | "project" | "topic", content, topic?, description?, mode="write" | "append", cwd, clearPending?, batchId?, batchIds?)` — atomic secret-redacted write. Pass explicit `batchId`/`batchIds` with `clearPending=true` to clear processed pending batches. For `scope="topic"`, pass a one-line `description`; the `## Topic Index` in `MEMORY.md` is regenerated from topic descriptions automatically.
+- `memory_delete(scope="user" | "project" | "topic" | "pending", topic?, matchText?, batchId?, batchIds?, all?, cwd)` — delete a topic file, clear pending batches (named `batchId`/`batchIds`, or `all=true` only when the user explicitly asks to discard the whole queue), or remove matching lines.
 - `memory_dream_snapshot(cwd, complete?)` — create a rollback backup before Auto Dream (`complete=false`) and mark completion after (`complete=true`).
 
 ## Common Actions

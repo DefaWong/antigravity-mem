@@ -7,7 +7,9 @@ import { fileURLToPath } from "node:url";
 
 import { loadConfig } from "./config.mjs";
 import { resolveProject } from "./project.mjs";
+import { isConversationApiAvailable } from "./runner/conversation-api.mjs";
 import { resolveExtractionDiagnostics } from "./runner/index.mjs";
+import { enqueueSidecarJob, isSidecarAvailable } from "./sidecar-state.mjs";
 import { listPendingBatchesSync, readMemorySnapshot, resolveUserFileForReadSync } from "./store.mjs";
 import { processStopJob, runAutoDreamForProject } from "./worker.mjs";
 
@@ -112,24 +114,33 @@ async function cmdStatus(flags) {
   const diag = resolveExtractionDiagnostics(config, paths);
   const { extractionMode } = diag;
   const warnings = [];
-  if (extractionMode === "manual-only" && pendingBatches.length > 0) {
+  if (!diag.hookHeadlessBackend && pendingBatches.length > 0) {
     warnings.push(
-      `${pendingBatches.length} pending batch(es) (${pendingTurnsCount} turns) queued while automatic extraction is off (manual-only).`,
+      `Pending backlog: ${pendingBatches.length} batch(es) (${pendingTurnsCount} turns) waiting with no active Sidecar backend. Run /memory-sync to drain them before automatic pruning.`,
     );
   } else if (pendingBatches.length >= 10) {
     warnings.push(
-      `Large pending backlog: ${pendingBatches.length} batch(es) (${pendingTurnsCount} turns) waiting. Run /memory-sync.`,
+      `Large pending backlog: ${pendingBatches.length} batch(es) (${pendingTurnsCount} turns) waiting. Run /memory-sync to drain them.`,
     );
   }
 
-  if (diag.agyBypassed) {
-    const minsLeft = Math.max(1, Math.ceil(diag.agyCircuit.remainingMs / 60_000));
+  if (diag.legacyRemovedBackend) {
     warnings.push(
-      `agy-cli temporarily bypassed (${minsLeft}m cooldown) and fell back to ${extractionMode}: ${diag.agyCircuit.reason || "runner failure"}`,
+      `Configured backend "${diag.legacyRemovedBackend}" was removed in v0.5.0; remove "backend" (or set "auto") to use the built-in Sidecar worker.`,
     );
-  } else if (diag.agyCircuit?.open) {
+  }
+  if (diag.sidecarBypassed) {
+    const minsLeft = Math.max(1, Math.ceil(diag.runnerCircuit.remainingMs / 60_000));
     warnings.push(
-      `agy-cli recorded a recent failure (not bypassed because backend is explicitly "${config.backend}"): ${diag.agyCircuit.reason || "runner failure"}`,
+      `Sidecar ConversationService temporarily bypassed (${minsLeft}m cooldown) and fell back to ${extractionMode}: ${diag.runnerCircuit.reason || "runner failure"}`,
+    );
+  } else if (diag.runnerCircuit?.open) {
+    const minsLeft = Math.max(1, Math.ceil(diag.runnerCircuit.remainingMs / 60_000));
+    const isAuto = config.backend === "auto" || Boolean(diag.legacyRemovedBackend);
+    warnings.push(
+      isAuto
+        ? `ConversationService circuit breaker is open (${minsLeft}m cooldown): ${diag.runnerCircuit.reason || "runner failure"}`
+        : `ConversationService recorded a recent failure (not bypassed because backend is explicitly "${config.backend}"): ${diag.runnerCircuit.reason || "runner failure"}`,
     );
   }
 
@@ -143,26 +154,25 @@ async function cmdStatus(flags) {
     configFileExists: existsSync(paths.configFile),
     enabled: config.enabled,
     extractionMode,
+    sidecar: {
+      alive: diag.sidecarState.alive,
+      pid: diag.sidecarState.pid || null,
+      startedAt: diag.sidecarState.startedAt ? new Date(diag.sidecarState.startedAt).toISOString() : null,
+      updatedAt: diag.sidecarState.updatedAt ? new Date(diag.sidecarState.updatedAt).toISOString() : null,
+      version: diag.sidecarState.version || null,
+    },
     warnings,
     runner: {
       configured: config.backend,
       hookHeadlessBackend: diag.hookHeadlessBackend,
-      ...(diag.agyCircuit?.open ? { agyCircuit: diag.agyCircuit, agyBypassed: diag.agyBypassed } : {}),
+      ...(diag.runnerCircuit?.open
+        ? { runnerCircuit: diag.runnerCircuit, sidecarBypassed: diag.sidecarBypassed }
+        : {}),
       shellSelected: diag.shellBackend || "(none available in this shell)",
       shellDetected: diag.shellRunners,
-      agyModel: config.agyModel || "(cli-default)",
-      agyEffort: config.agyEffort,
-      stopFallback: config.stopFallback,
-      stopFallbackCooldownMinutes: config.stopFallbackCooldownMinutes,
-      inlineSync: {
-        enabled: config.inlineSync?.enabled !== false,
-        nudgeMinInvocations: config.inlineSync?.nudgeMinInvocations ?? 8,
-        maxBatchesPerTurn: config.inlineSync?.maxBatchesPerTurn ?? 3,
-        maxChars: config.inlineSync?.maxChars ?? 3600,
-      },
-      pendingHintOnSessionStart: config.pendingHintOnSessionStart,
       extractModel: config.extractModel,
       dreamModel: config.dreamModel,
+      notifyBackgroundSaves: config.notifyBackgroundSaves === true,
     },
     project: {
       key: project.key,
@@ -210,6 +220,15 @@ async function cmdInspect(flags) {
 async function cmdDream(flags) {
   const { config, paths } = loadConfig();
   const project = resolveProject(flags.cwd || process.cwd());
+  if (!isConversationApiAvailable(process.env) && isSidecarAvailable(paths)) {
+    const jobFile = enqueueSidecarJob(paths, {
+      mode: "dream",
+      force: flags.force !== false,
+      cwd: project.cwd,
+    });
+    console.log(JSON.stringify({ status: "queued_to_sidecar", projectKey: project.key, jobFile }, null, 2));
+    return;
+  }
   const res = await runAutoDreamForProject(project, {
     config,
     paths,
@@ -220,17 +239,31 @@ async function cmdDream(flags) {
 
 async function cmdExtract(flags) {
   const { config, paths } = loadConfig();
-  const transcriptPath = String(flags.transcript || "").trim();
-  if (!transcriptPath) {
+  const rawTranscript = typeof flags.transcript === "string" ? flags.transcript.trim() : "";
+  if (!rawTranscript) {
     console.error("Usage: cli.mjs extract --transcript <path> [--conversation <id>] [--cwd <dir>]");
     process.exit(1);
   }
+  // Resolve paths in the caller's shell cwd before handing off to the Sidecar (whose cwd is sidecars/worker/).
+  const transcriptPath = resolve(rawTranscript);
+  const rawCwd = typeof flags.cwd === "string" ? flags.cwd.trim() : "";
+  const cwd = resolve(rawCwd || process.cwd());
   const conversationId = String(flags.conversation || `manual-${Date.now()}`);
+  if (!isConversationApiAvailable(process.env) && isSidecarAvailable(paths)) {
+    const jobFile = enqueueSidecarJob(paths, {
+      conversationId,
+      transcriptPath,
+      cwd,
+      force: true,
+    });
+    console.log(JSON.stringify({ status: "queued_to_sidecar", conversationId, jobFile }, null, 2));
+    return;
+  }
   const res = await processStopJob(
     {
       conversationId,
       transcriptPath,
-      cwd: flags.cwd || process.cwd(),
+      cwd,
     },
     { config, paths, force: true },
   );
@@ -258,6 +291,14 @@ function cmdDoctor() {
     mcpConfigValid = false;
   }
 
+  let sidecarManifestValid = false;
+  try {
+    const sc = JSON.parse(readFileSync(join(REPO_ROOT, "sidecars", "worker", "sidecar.json"), "utf8"));
+    sidecarManifestValid = Boolean(sc?.command && Array.isArray(sc?.args) && sc.args.length > 0);
+  } catch {
+    sidecarManifestValid = false;
+  }
+
   let recentLogs = [];
   if (existsSync(paths.logFile)) {
     const lines = readFileSync(paths.logFile, "utf8").trim().split("\n").filter(Boolean);
@@ -275,13 +316,20 @@ function cmdDoctor() {
     pluginSymlink: linkInfo,
     hooksJsonValid: hooksValid,
     mcpConfigValid,
+    sidecarManifestValid,
+    sidecar: {
+      alive: diag.sidecarState.alive,
+      pid: diag.sidecarState.pid || null,
+      startedAt: diag.sidecarState.startedAt ? new Date(diag.sidecarState.startedAt).toISOString() : null,
+      updatedAt: diag.sidecarState.updatedAt ? new Date(diag.sidecarState.updatedAt).toISOString() : null,
+      version: diag.sidecarState.version || null,
+    },
     dataDir: paths.dataDir,
     extractionMode: diag.extractionMode,
     hookHeadlessBackend: diag.hookHeadlessBackend,
-    ...(diag.agyCircuit?.open ? { agyCircuit: diag.agyCircuit, agyBypassed: diag.agyBypassed } : {}),
-    inlineSyncEnabled: config.inlineSync?.enabled !== false,
-    appNativeSubagentFallback: config.stopFallback,
-    pendingHintOnSessionStart: config.pendingHintOnSessionStart,
+    ...(diag.runnerCircuit?.open
+      ? { runnerCircuit: diag.runnerCircuit, sidecarBypassed: diag.sidecarBypassed }
+      : {}),
     currentShellRunners: { selected: diag.shellBackend, detected: diag.shellRunners },
     lastObservedHookEnvCaps: diag.lastHookEnvCaps,
     recentEvents: recentLogs.map((e) => ({
@@ -295,25 +343,17 @@ function cmdDoctor() {
 
   console.log(JSON.stringify(report, null, 2));
 
-  if (diag.hookHeadlessBackend) {
+  if (diag.hookHeadlessBackend === "sidecar") {
     console.log(
-      `\n[OK] Running in silent headless background mode (\`headless:${diag.hookHeadlessBackend}\`): detached worker runs extraction + Auto Dream with zero chat interruption.`,
+      `\n[OK] Running in silent Sidecar mode (\`headless:sidecar\`, pid=${diag.sidecarState.pid}): background worker drains extraction + Auto Dream via ConversationService with zero chat interruption.`,
     );
-  } else if (config.stopFallback !== "off") {
+  } else if (diag.hookHeadlessBackend === "conversation-api") {
     console.log(
-      `\n[OK] Running in opt-in Desktop subagent mode (\`desktop-subagent:${config.stopFallback}\`): Stop hook launches Flash subagent fallback when thresholds are met.`,
-    );
-  } else if (config.inlineSync?.enabled !== false) {
-    console.log(
-      "\n[OK] Running in zero-interruption Desktop inline mode (`desktop-inline`): in-turn anti-forget nudge + silent next-turn pending digest (install & sign in to `agy` CLI anytime to auto-upgrade to silent detached `headless:agy-cli`).",
-    );
-  } else if (config.pendingHintOnSessionStart) {
-    console.log(
-      '\n[OK] Running in SessionStart Pending Sync hint mode (`stopFallback: "off"`, `inlineSync.enabled: false`, `pendingHintOnSessionStart: true`).',
+      "\n[OK] Running in direct ConversationService mode (`headless:conversation-api`): background worker runs extraction + Auto Dream with zero chat interruption.",
     );
   } else {
     console.log(
-      '\n[NOTE] Running in manual/MCP-only mode. Enable `inlineSync`, install `agy` CLI, or configure `openaiCompat` for automatic extraction.',
+      "\n[NOTE] Sidecar worker is not currently active (`pending-queue` mode): Stop quietly queues redacted turns into `.state/pending/` for automatic digestion once the Desktop App Sidecar runs (or manual `/memory-sync`).",
     );
   }
 }

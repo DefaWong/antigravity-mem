@@ -1,0 +1,10 @@
+{
+  "command": "node",
+  "args": ["main.mjs"],
+  "env": {
+    "NODE_USE_ENV_PROXY": "0"
+  },
+  "restart_policy": "always",
+  "display_name": "Memory Worker",
+  "description": "Silent background memory extraction and Auto Dream worker powered by Antigravity ConversationService."
+}

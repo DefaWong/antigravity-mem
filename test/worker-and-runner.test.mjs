@@ -22,7 +22,6 @@ import { INTERNAL_SENTINEL } from "../src/internal-guard.mjs";
 import { withLock } from "../src/lock.mjs";
 import { executeTool } from "../src/mcp-server.mjs";
 import { resolveProject } from "../src/project.mjs";
-import { findAgyBinary, resolveAgyCliModel, runViaAgyCli } from "../src/runner/agy-cli.mjs";
 import { runViaConversationApi } from "../src/runner/conversation-api.mjs";
 import { getBackendCircuitState, recordRunnerOutcome, resolveExtractionDiagnostics } from "../src/runner/index.mjs";
 import { getProjectPaths, listPendingBatchesSync, readJsonSync, savePendingExtract } from "../src/store.mjs";
@@ -88,8 +87,7 @@ test("processStopJob batches regular turns, preserves explicit remember across f
           throw new Error("temporary network error");
         },
         // A headless backend is still usable after one transient failure, so the turns stay queued for a retry
-        // (stated explicitly: the outcome must not depend on whether this machine happens to have `agy`).
-        detectBackend: () => "agy-cli",
+        detectBackend: () => "conversation-api",
       },
     );
     assert.equal(failRes.status, "failed");
@@ -352,104 +350,7 @@ test("withLock respects live PID owner and reclaims dead-PID stale lock safely",
   }
 });
 
-test("runViaAgyCli decodes chunked multi-byte UTF-8, omits Desktop tier aliases, uses stream-json for oversized prompts, and auto-cleans temp conversations", async () => {
-  const root = mkdtempSync(join(tmpdir(), "agy-auto-mem-agycli-"));
-  try {
-    assert.equal(resolveAgyCliModel("flash", {}), "");
-    assert.equal(resolveAgyCliModel("pro", {}), "");
-    assert.equal(resolveAgyCliModel("gemini-4-hydrogen-low", {}), "gemini-4-hydrogen-low");
-    assert.equal(resolveAgyCliModel("flash", { agyModel: "gemini-4-carbon-low" }), "gemini-4-carbon-low");
-
-    const cleanLog = join(root, "cleaned.json");
-    const fakeBin = join(root, "fake-agy.mjs");
-    writeFileSync(
-      fakeBin,
-      `#!${process.execPath}
-import { existsSync, readFileSync, writeFileSync } from "node:fs";
-const args = process.argv.slice(2);
-if (args[0] === "conversations" && args[1] === "clean") {
-  const log = existsSync(${JSON.stringify(cleanLog)}) ? JSON.parse(readFileSync(${JSON.stringify(cleanLog)}, "utf8")) : [];
-  log.push(args);
-  writeFileSync(${JSON.stringify(cleanLog)}, JSON.stringify(log));
-  process.exit(0);
-}
-const modelIdx = args.indexOf("--model");
-const passedModel = modelIdx >= 0 ? args[modelIdx + 1] : "";
-const pIdx = args.indexOf("-p");
-const isStream = args.includes("stream-json");
-let promptText = "";
-if (isStream) {
-  const line = readFileSync(0, "utf8").trim().split("\\n")[0];
-  const parsed = JSON.parse(line);
-  if (parsed.event !== "user" || !parsed.message?.content) process.exit(2);
-  promptText = parsed.message.content;
-} else {
-  promptText = pIdx >= 0 ? args[pIdx + 1] : "";
-}
-const convId = isStream ? "conv-stream-9999" : "conv-json-1111";
-const inner = JSON.stringify({
-  noop: false,
-  reason: "你好🚀世界",
-  memory_md:
-    "len=" +
-    promptText.length +
-    " via=" +
-    (isStream ? "stream-json" : "argv") +
-    " model=" +
-    (passedModel || "default") +
-    " noslash=" +
-    args.includes("--disable-slash-commands"),
-});
-const payload = isStream
-  ? JSON.stringify({ event: "init", conversation_id: convId }) +
-    "\\n" +
-    JSON.stringify({ event: "result", result: { conversation_id: convId, status: "SUCCESS", response: inner } }) +
-    "\\n"
-  : JSON.stringify({ conversation_id: convId, status: "SUCCESS", response: inner });
-const buf = Buffer.from(payload, "utf8");
-// Split right inside a multi-byte UTF-8 sequence to test Buffer decoding
-const splitAt = buf.indexOf(Buffer.from("🚀", "utf8")) + 2;
-process.stdout.write(buf.subarray(0, splitAt));
-setTimeout(() => process.stdout.write(buf.subarray(splitAt)), 15);
-`,
-    );
-    chmodSync(fakeBin, 0o755);
-
-    const smallOut = await runViaAgyCli({
-      prompt: "hello",
-      model: "flash",
-      config: { runnerTimeoutMs: 5000 },
-      binOverride: fakeBin,
-    });
-    const smallParsed = JSON.parse(smallOut);
-    assert.equal(smallParsed.reason, "你好🚀世界");
-    assert.match(smallParsed.memory_md, /via=argv/);
-    assert.match(smallParsed.memory_md, /model=default/, "Desktop tier alias 'flash' must be omitted for agy CLI");
-    assert.match(smallParsed.memory_md, /noslash=true/);
-
-    const hugePrompt = "a".repeat(100_000);
-    const bigOut = await runViaAgyCli({
-      prompt: hugePrompt,
-      model: "flash",
-      config: { runnerTimeoutMs: 5000, agyModel: "gemini-4-hydrogen-low" },
-      binOverride: fakeBin,
-    });
-    const bigParsed = JSON.parse(bigOut);
-    assert.equal(bigParsed.reason, "你好🚀世界");
-    assert.match(bigParsed.memory_md, /len=100000 via=stream-json/);
-    assert.match(bigParsed.memory_md, /model=gemini-4-hydrogen-low/);
-
-    const cleaned = JSON.parse(readFileSync(cleanLog, "utf8"));
-    assert.deepEqual(cleaned, [
-      ["conversations", "clean", "--yes", "conv-json-1111"],
-      ["conversations", "clean", "--yes", "conv-stream-9999"],
-    ]);
-  } finally {
-    rmSync(root, { recursive: true, force: true });
-  }
-});
-
-test("agy-cli auth failure opens circuit breaker, hands pending turns off to desktop-inline seamlessly, and self-heals on recovery", async () => {
+test("ConversationService auth failure opens circuit breaker, queues pending fallback seamlessly, and self-heals on recovery", async () => {
   const root = mkdtempSync(join(tmpdir(), "agy-circuit-handoff-"));
   try {
     const dataDir = join(root, "data");
@@ -459,6 +360,13 @@ test("agy-cli auth failure opens circuit breaker, hands pending turns off to des
     const env = { ANTIGRAVITY_MEM_DATA_DIR: dataDir };
     const { config, paths } = loadConfig(env);
     const project = resolveProject(repoDir);
+
+    // Advertise an active Sidecar so auto diagnostics see sidecarBypassed when circuit trips.
+    mkdirSync(paths.stateDir, { recursive: true });
+    writeFileSync(
+      paths.sidecarStateFile,
+      JSON.stringify({ pid: process.pid, startedAt: Date.now(), updatedAt: Date.now(), ready: true, version: "0.5.0" }),
+    );
 
     const transcript = join(root, "transcript_full.jsonl");
     writeFileSync(
@@ -470,40 +378,44 @@ test("agy-cli auth failure opens circuit breaker, hands pending turns off to des
       }) + step(1, { source: "MODEL", type: "PLANNER_RESPONSE", content: "好的，已记下。" }),
     );
 
-    // Simulate agy-cli failing with authentication required -> circuit opens and hands turns off to .state/pending/
+    // Simulate ConversationService failing with HTTP 403 -> circuit opens immediately and queues turns into .state/pending/
     const res = await processStopJob(
       { conversationId: "conv-circuit", transcriptPath: transcript, cwd: repoDir },
       {
-        config: { ...config, backend: "auto", inlineSync: { ...config.inlineSync, enabled: true } },
+        config: { ...config, backend: "auto" },
         paths,
         env: { ...env },
         runModel: async () => {
-          const outcome = await recordRunnerOutcome(paths, "agy-cli", {
+          const outcome = await recordRunnerOutcome(paths, "conversation-api", {
             ok: false,
-            error: "agy -p exited 1: authentication required",
+            error: "ConversationService/CreateConversation HTTP 403: permission denied",
           });
-          const err = new Error("agy -p exited 1: authentication required");
-          err.backend = "agy-cli";
+          const err = new Error("ConversationService/CreateConversation HTTP 403: permission denied");
+          err.backend = "conversation-api";
           err.circuitOpened = outcome.circuitOpened;
           throw err;
         },
       },
     );
 
-    assert.equal(getBackendCircuitState(paths, "agy-cli").open, true);
-    assert.equal(getBackendCircuitState(paths, "agy-cli").authFailure, true);
-    assert.equal(res.status, "handed_off_to_inline");
+    assert.equal(getBackendCircuitState(paths, "conversation-api").open, true);
+    assert.equal(getBackendCircuitState(paths, "sidecar").open, true, "sidecar shares conversation-api circuit");
+    assert.equal(getBackendCircuitState(paths, "conversation-api").authFailure, true);
+    assert.equal(res.status, "queued_pending_fallback");
     assert.equal(listPendingBatchesSync(paths, project.key).length, 1);
 
-    // Diagnostics now automatically report desktop-inline instead of headless:agy-cli while circuit is open
+    // Diagnostics automatically report pending-queue + sidecarBypassed while circuit is open
     const diagBypassed = resolveExtractionDiagnostics(config, paths, { ANTIGRAVITY_MEM_DATA_DIR: dataDir });
-    assert.equal(diagBypassed.extractionMode, "desktop-inline");
+    assert.equal(diagBypassed.extractionMode, "pending-queue");
     assert.equal(diagBypassed.hookHeadlessBackend, null);
-    assert.equal(diagBypassed.agyCircuit.open, true);
+    assert.equal(diagBypassed.runnerCircuit.open, true);
+    assert.equal(diagBypassed.sidecarBypassed, true);
 
-    // A successful run clears the circuit automatically
-    await recordRunnerOutcome(paths, "agy-cli", { ok: true });
-    assert.equal(getBackendCircuitState(paths, "agy-cli").open, false);
+    // A successful run clears the circuit automatically and restores headless:sidecar
+    await recordRunnerOutcome(paths, "conversation-api", { ok: true });
+    assert.equal(getBackendCircuitState(paths, "conversation-api").open, false);
+    const diagHealed = resolveExtractionDiagnostics(config, paths, { ANTIGRAVITY_MEM_DATA_DIR: dataDir });
+    assert.equal(diagHealed.extractionMode, "headless:sidecar");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }
@@ -613,8 +525,8 @@ test("runViaConversationApi creates, archives, polls, reads transcript_full.json
   }
 });
 
-test("v0.4.3 review regressions: locked runner-health updates, parse-failure circuit tripping, pre-opened circuit handoff, timeout cleanup, executable agy check, and dream payload mode", async () => {
-  const root = mkdtempSync(join(tmpdir(), "agy-v043-worker-"));
+test("runner regressions: locked runner-health updates, parse-failure circuit tripping, pre-opened circuit fallback, and dream payload mode", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agy-v050-worker-"));
   try {
     const dataDir = join(root, "data");
     const repoDir = join(root, "repo");
@@ -624,49 +536,45 @@ test("v0.4.3 review regressions: locked runner-health updates, parse-failure cir
     const { config, paths } = loadConfig(env);
     const project = resolveProject(repoDir);
 
-    // 1. [P2] Concurrent recordRunnerOutcome calls serialize cleanly under runner-health lock (2 failures -> circuit opens)
+    // 1. Concurrent recordRunnerOutcome calls serialize cleanly under runner-health lock (2 failures -> circuit opens)
     await Promise.all([
-      recordRunnerOutcome(paths, "agy-cli", { ok: false, error: "transient error 1" }),
-      recordRunnerOutcome(paths, "agy-cli", { ok: false, error: "transient error 2" }),
+      recordRunnerOutcome(paths, "conversation-api", { ok: false, error: "transient error 1" }),
+      recordRunnerOutcome(paths, "conversation-api", { ok: false, error: "transient error 2" }),
     ]);
-    const healthAfter2 = getBackendCircuitState(paths, "agy-cli");
+    const healthAfter2 = getBackendCircuitState(paths, "conversation-api");
     assert.equal(healthAfter2.consecutiveFailures, 2, "concurrent failures must not overwrite each other's count");
     assert.equal(healthAfter2.open, true, "reaching 2 consecutive failures must open circuit");
 
-    // Models "agy is installed and only its circuit breaker decides" without probing this machine for a real binary.
-    const agyBehindCircuit = (_config, _env, p) => (getBackendCircuitState(p, "agy-cli").open ? null : "agy-cli");
+    const behindCircuit = (_config, _env, p) => (getBackendCircuitState(p, "conversation-api").open ? null : "conversation-api");
 
-    // 2. [P2] When circuit is ALREADY open before worker invokes runExtractionModel (no err.circuitOpened),
-    //    processStopJob still hands turns off cleanly to .state/pending/!
+    // 2. When circuit is ALREADY open before worker invokes runExtractionModel, processStopJob queues turns cleanly to .state/pending/
     const transcript = join(root, "t_preopen.jsonl");
     writeFileSync(
       transcript,
       step(0, {
         source: "USER_EXPLICIT",
         type: "USER_INPUT",
-        content: "<USER_REQUEST>\n记住：预开熔断也要无缝移交 inline 队列。\n</USER_REQUEST>",
+        content: "<USER_REQUEST>\n记住：预开熔断也要无缝移交 pending 队列。\n</USER_REQUEST>",
       }) + step(1, { source: "MODEL", type: "PLANNER_RESPONSE", content: "ok" }),
     );
     const preOpenRes = await processStopJob(
       { conversationId: "conv-preopen", transcriptPath: transcript, cwd: repoDir },
       {
-        config: { ...config, backend: "auto", inlineSync: { ...config.inlineSync, enabled: true } },
+        config: { ...config, backend: "auto" },
         paths,
         env,
-        detectBackend: agyBehindCircuit,
+        detectBackend: behindCircuit,
         runModel: async () => {
-          // Simulates runExtractionModel failing because selectBackend returned null (no err.circuitOpened property!)
           throw new Error("No extraction backend available");
         },
       },
     );
-    assert.equal(preOpenRes.status, "handed_off_to_inline", "already-open circuit must still hand off to inline queue");
+    assert.equal(preOpenRes.status, "queued_pending_fallback");
     assert.equal(listPendingBatchesSync(paths, project.key).length, 1);
 
-    // Clear circuit for next sub-test
-    await recordRunnerOutcome(paths, "agy-cli", { ok: true });
+    await recordRunnerOutcome(paths, "conversation-api", { ok: true });
 
-    // 3. [P2] Invalid JSON / schema output from runner must NOT reset circuit and trips circuit after 2 parse failures!
+    // 3. Invalid JSON / schema output from runner must NOT reset circuit and trips circuit after 2 parse failures
     const transcriptBad = join(root, "t_badjson.jsonl");
     writeFileSync(
       transcriptBad,
@@ -676,66 +584,22 @@ test("v0.4.3 review regressions: locked runner-health updates, parse-failure cir
         content: "<USER_REQUEST>\n记住：返回非 JSON 也要计入熔断计数。\n</USER_REQUEST>",
       }) + step(1, { source: "MODEL", type: "PLANNER_RESPONSE", content: "ok" }),
     );
-    const fakeInvalidRun = async () => ({ backend: "agy-cli", output: "NOT VALID JSON AT ALL" });
+    const fakeInvalidRun = async () => ({ backend: "conversation-api", output: "NOT VALID JSON AT ALL" });
     const parseFail1 = await processStopJob(
       { conversationId: "conv-badjson", transcriptPath: transcriptBad, cwd: repoDir },
-      { config, paths, env, runModel: fakeInvalidRun, detectBackend: agyBehindCircuit },
+      { config, paths, env, runModel: fakeInvalidRun, detectBackend: behindCircuit },
     );
     assert.equal(parseFail1.status, "parse_failed");
-    assert.equal(getBackendCircuitState(paths, "agy-cli").consecutiveFailures, 1);
+    assert.equal(getBackendCircuitState(paths, "conversation-api").consecutiveFailures, 1);
 
     const parseFail2 = await processStopJob(
       { conversationId: "conv-badjson", transcriptPath: transcriptBad, cwd: repoDir },
-      { config, paths, env, runModel: fakeInvalidRun, detectBackend: agyBehindCircuit },
+      { config, paths, env, runModel: fakeInvalidRun, detectBackend: behindCircuit },
     );
-    assert.equal(getBackendCircuitState(paths, "agy-cli").open, true, "2nd parse failure must open circuit");
-    assert.equal(parseFail2.status, "handed_off_to_inline", "opening circuit on parse failure must hand off to inline");
+    assert.equal(getBackendCircuitState(paths, "conversation-api").open, true, "2nd parse failure must open circuit");
+    assert.equal(parseFail2.status, "queued_pending_fallback");
 
-    // 4. [P2] Stream-json timeout AFTER receiving init conversation_id still cleans up the temp conversation!
-    // Use /bin/sh (starts in <5ms even under parallel test load) so `init` is deterministically emitted before timeout.
-    const cleanLog = join(root, "timeout-cleaned.txt");
-    const slowBin = join(root, "slow-agy.sh");
-    writeFileSync(
-      slowBin,
-      `#!/bin/sh
-if [ "$1" = "conversations" ] && [ "$2" = "clean" ]; then
-  printf '%s %s %s %s' "$1" "$2" "$3" "$4" > ${JSON.stringify(cleanLog)}
-  exit 0
-fi
-printf '{"event":"init","conversation_id":"conv-timeout-7777"}\\n'
-exec sleep 30
-`,
-    );
-    chmodSync(slowBin, 0o755);
-    await assert.rejects(
-      () =>
-        runViaAgyCli({
-          prompt: "z".repeat(95_000),
-          model: "flash",
-          config: { runnerTimeoutMs: 800 },
-          binOverride: slowBin,
-        }),
-      /timed out/,
-    );
-    assert.ok(existsSync(cleanLog), "cleanup must run even when agy stream-json times out after init");
-    assert.equal(readFileSync(cleanLog, "utf8"), "conversations clean --yes conv-timeout-7777");
-
-    // 5. [P2] findAgyBinary skips directories and non-executable files to select next usable binary
-    const badDir = join(root, "agy-dir");
-    const nonExec = join(root, "agy-nonexec");
-    const goodExec = join(root, "agy-good");
-    mkdirSync(badDir);
-    writeFileSync(nonExec, "#!/bin/sh\necho no\n");
-    chmodSync(nonExec, 0o644);
-    writeFileSync(goodExec, "#!/bin/sh\necho ok\n");
-    chmodSync(goodExec, 0o755);
-    assert.equal(
-      findAgyBinary({ skipWhich: true, extraCandidates: [badDir, nonExec, goodExec] }),
-      goodExec,
-      "must skip directory and non-executable file",
-    );
-
-    // 6. [P2] processWorkerPayload dispatches standalone dream mode cleanly
+    // 4. processWorkerPayload dispatches standalone dream mode cleanly (including payload.force)
     await executeTool(
       "memory_write",
       { scope: "topic", topic: "t1.md", description: "T1", content: "# T1\n- alpha", cwd: repoDir },
@@ -760,7 +624,7 @@ exec sleep 30
         env,
         runModel: async () => {
           dreamRan = true;
-          return { backend: "agy-cli", output: JSON.stringify({ noop: true, reason: "already compact" }) };
+          return { backend: "conversation-api", output: JSON.stringify({ noop: true, reason: "already compact" }) };
         },
       },
     );
@@ -780,7 +644,7 @@ test("a Stop that lands while a worker's model call is in flight is kept, queued
     const env = { ANTIGRAVITY_MEM_DATA_DIR: dataDir };
     const { config, paths } = loadConfig(env);
     const project = resolveProject(repoDir);
-    const headless = () => "agy-cli";
+    const headless = () => "sidecar";
     const spawned = [];
     const hookOptions = { env, detectBackend: headless, spawnWorker: (_paths, payload) => spawned.push(payload) };
     const transcript = join(root, "transcript_full.jsonl");
@@ -878,16 +742,6 @@ test("queued pending batches ride along with the next background extraction and 
       trigger: "deep_work_turn",
       turns: [{ role: "user", stepIndex: 0, content: "Backlog: the staging database host is pg-staging-2." }],
     });
-    // A batch the main agent was handed a moment ago is still its to finish.
-    const inFlight = await savePendingExtract(paths, project, {
-      conversationId: "conv-inline",
-      trigger: "deep_work_turn",
-      turns: [{ role: "user", stepIndex: 0, content: "In flight: being handled inline right now." }],
-    });
-    writeFileSync(
-      inFlight.path,
-      JSON.stringify({ ...JSON.parse(readFileSync(inFlight.path, "utf8")), inlineClaimedAt: Date.now() }),
-    );
 
     const transcript = join(root, "transcript_full.jsonl");
     writeFileSync(
@@ -896,7 +750,7 @@ test("queued pending batches ride along with the next background extraction and 
         step(1, { source: "MODEL", type: "PLANNER_RESPONSE", content: "好的。" }),
     );
     const job = { conversationId: "conv-now", transcriptPath: transcript, cwd: repoDir };
-    const options = { config, paths, env, detectBackend: () => "agy-cli" };
+    const options = { config, paths, env, detectBackend: () => "sidecar" };
 
     // The run fails: the adopted turns must already be safe in the cursor, not lost with their batch file.
     const failed = await processStopJob(job, {
@@ -908,8 +762,8 @@ test("queued pending batches ride along with the next background extraction and 
     assert.equal(failed.status, "failed");
     assert.deepEqual(
       listPendingBatchesSync(paths, project.key).map((b) => b.batchId),
-      [inFlight.batchId],
-      "the adopted batch leaves the queue; the in-flight one is left alone",
+      [],
+      "the adopted batch leaves the queue once persisted safely in cursor",
     );
     const afterFailure = readJsonSync(cursorPathFor(paths, "conv-now"), {});
     assert.ok(afterFailure.pendingTurns.some((t) => /pg-staging-2/.test(t.content)));
@@ -919,15 +773,14 @@ test("queued pending batches ride along with the next background extraction and 
       ...options,
       runModel: async (args) => {
         prompt = args.prompt;
-        return { backend: "mock", output: '{"noop": true, "reason": "nothing durable"}' };
+        return { backend: "conversation-api", output: '{"noop": true, "reason": "nothing durable"}' };
       },
     });
     assert.equal(ok.status, "completed");
     assert.match(prompt, /pnpm 9/);
     assert.match(prompt, /pg-staging-2/, "the backlog is digested by the background run");
-    assert.doesNotMatch(prompt, /being handled inline/);
     assert.deepEqual(readJsonSync(cursorPathFor(paths, "conv-now"), {}).pendingTurns, []);
-    assert.deepEqual(listPendingBatchesSync(paths, project.key).map((b) => b.batchId), [inFlight.batchId]);
+    assert.deepEqual(listPendingBatchesSync(paths, project.key), []);
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

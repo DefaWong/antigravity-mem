@@ -61,7 +61,7 @@ Extract ONLY genuinely durable, non-obvious, reusable knowledge from the new con
 
 WHERE NEW KNOWLEDGE GOES (you can only ADD; existing memory is never rewritten by you):
 - \`topics\` — the default home. Each topic file is ONE focused, self-describing subject (lowercase kebab-case filename, ideally <= 80 lines) with a concise one-line \`description\` (**under 100 chars** so it never truncates in the Topic Index).
-  - Prefer a NEW small topic file for a new subject (e.g. \`staging-ssh-access.md\`, \`agy-cli-quirks.md\`) over turning an existing file into a multi-subject catch-all.
+  - Prefer a NEW small topic file for a new subject (e.g. \`staging-ssh-access.md\`, \`deploy-quirks.md\`) over turning an existing file into a multi-subject catch-all.
   - Use \`"action": "append"\` ONLY to add genuinely new, non-redundant bullets to an existing topic on the exact same subject; use \`"write"\` only for a new file or when an existing topic must be corrected as a whole (then preserve everything in it that is still valid).
   - What IS worth keeping (facts you CANNOT quickly deduce from reading the repo):
     1. External infra / test-box / staging / jump-host access (SSH aliases, hostnames, ports, service dirs, log paths, restart commands; env-var NAMES only, NEVER secrets).

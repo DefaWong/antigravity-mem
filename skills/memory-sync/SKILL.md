@@ -6,7 +6,7 @@ disable-model-invocation: true
 
 # Memory Sync
 
-Drain queued pending conversation turns (accumulated in `desktop-inline`, between cooldown-gated `stopFallback` runs, or when `stopFallback: "off"`) and persist durable, reusable memories under `~/.antigravity-mem/`.
+Drain queued pending conversation turns (accumulated while the Sidecar worker was offline, in CLI/IDE, or during a circuit-breaker cooldown) and persist durable, reusable memories under `~/.antigravity-mem/`.
 
 ## Steps (ALWAYS use `antigravity-mem_memory` MCP tools — do NOT run `cli.mjs`)
 

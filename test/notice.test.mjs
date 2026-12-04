@@ -18,15 +18,17 @@ import { cursorPathFor, processStopJob } from "../src/worker.mjs";
 const step = (index, fields) => `${JSON.stringify({ step_index: index, status: "DONE", ...fields })}\n`;
 const user = (i, text) => step(i, { source: "USER_EXPLICIT", type: "USER_INPUT", content: `<USER_REQUEST>\n${text}\n</USER_REQUEST>` });
 
-test("background extraction queues a save notice that the next user turn surfaces exactly once", async () => {
+test("background save notices are off by default and surface once when opted into via notifyBackgroundSaves: true", async () => {
   const root = mkdtempSync(join(tmpdir(), "agm-notice-"));
   try {
     const dataDir = join(root, "data");
     const repoDir = join(root, "repo");
     mkdirSync(repoDir, { recursive: true });
     const env = { ANTIGRAVITY_MEM_DATA_DIR: dataDir };
-    const { config, paths } = loadConfig(env);
+    const { config: defaultConfig, paths } = loadConfig(env);
     const project = resolveProject(repoDir);
+
+    assert.equal(defaultConfig.notifyBackgroundSaves, false, "notifyBackgroundSaves must default to false");
 
     const transcript = join(root, "transcript_full.jsonl");
     writeFileSync(
@@ -34,6 +36,27 @@ test("background extraction queues a save notice that the next user turn surface
       user(0, "记住：部署用 ssh deploy-host 然后跑 ./deploy.sh") +
         step(1, { source: "MODEL", type: "PLANNER_RESPONSE", content: "好的，已了解部署流程。" }),
     );
+
+    const runModelSilent = async () => ({
+      backend: "mock",
+      output: JSON.stringify({
+        noop: false,
+        reason: "captured deploy workflow",
+        memory_append: "- Deploy: see topics/infra.md",
+      }),
+    });
+
+    // With default config (notifyBackgroundSaves: false), background save stays 100% silent (no notice file written).
+    const rSilent = await processStopJob(
+      { conversationId: "c0", transcriptPath: transcript, cwd: repoDir },
+      { config: defaultConfig, paths, env, runModel: runModelSilent },
+    );
+    assert.equal(rSilent.status, "completed");
+    assert.equal(existsSync(join(paths.noticesDir, `${project.key}.json`)), false);
+
+    // Opt in via config.json -> notices are queued and surfaced once on the next user turn.
+    writeFileSync(paths.configFile, JSON.stringify({ notifyBackgroundSaves: true }));
+    const { config } = loadConfig(env);
 
     let seenPrompt = "";
     const runModel = async ({ prompt }) => {
@@ -72,7 +95,7 @@ test("background extraction queues a save notice that the next user turn surface
     assert.equal(existsSync(join(paths.noticesDir, `${project.key}.json`)), false);
     assert.deepEqual(await call(), {});
 
-    // noop runs and disabled config never queue notices.
+    // noop runs never queue notices.
     assert.equal(await recordBackgroundSaveNotice(paths, project, { kind: "extract", reason: "nothing", applied: null }), false);
     assert.deepEqual(await consumeBackgroundSaveNotices(paths, project.key), []);
 

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { existsSync, lstatSync, mkdirSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { cp, mkdir, readdir, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { basename, dirname, join, relative, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import { withLock } from "./lock.mjs";
 import { escapeMemoryTag, redactSecrets } from "./redact.mjs";
@@ -65,6 +65,10 @@ export function sanitizeTopicFilename(rawName) {
   return name;
 }
 
+function isEscapingRelative(rel) {
+  return rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel);
+}
+
 /**
  * Enforce that `targetPath` (and all of its existing ancestors, plus the file itself
  * if present) resolves strictly inside `dataDir` with no symlink escaping outside.
@@ -87,7 +91,7 @@ export function assertWithinDataDir(dataDir, targetPath) {
     }
     const realTarget = realpathSync(absTarget);
     const rel = relative(realRoot, realTarget);
-    if (rel.startsWith("..") || resolve(realRoot, rel) !== realTarget) {
+    if (isEscapingRelative(rel) || resolve(realRoot, rel) !== realTarget) {
       throw new Error(`Path escapes antigravity-mem data directory: ${targetPath}`);
     }
     return realTarget;
@@ -105,12 +109,12 @@ export function assertWithinDataDir(dataDir, targetPath) {
   }
   const realAncestor = realpathSync(probe);
   const relAncestor = relative(realRoot, realAncestor);
-  if (relAncestor.startsWith("..")) {
+  if (isEscapingRelative(relAncestor)) {
     throw new Error(`Path escapes antigravity-mem data directory: ${targetPath}`);
   }
   const reconstructed = resolve(realAncestor, ...missingParts);
   const relFinal = relative(realRoot, reconstructed);
-  if (relFinal.startsWith("..")) {
+  if (isEscapingRelative(relFinal)) {
     throw new Error(`Path escapes antigravity-mem data directory: ${targetPath}`);
   }
   return reconstructed;

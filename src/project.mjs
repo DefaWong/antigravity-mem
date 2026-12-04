@@ -1,6 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 function shortHash(value) {
   return createHash("sha256").update(String(value)).digest("hex").slice(0, 8);
@@ -138,16 +138,26 @@ export function resolveProject(cwd, workspacePaths = []) {
   };
 }
 
+function normalizeForPrefix(p) {
+  const normalized = safeRealpath(p).replace(/[\\/]+$/, "");
+  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+}
+
 /**
  * Check whether a project falls under any configured `excludePaths` prefix.
  */
 export function isExcludedWorkspace(project, excludePaths = []) {
   if (!Array.isArray(excludePaths) || excludePaths.length === 0) return false;
-  const targets = [project?.cwd, project?.repoRoot, project?.sharedRoot].filter(Boolean).map(safeRealpath);
+  const targets = [project?.cwd, project?.repoRoot, project?.sharedRoot].filter(Boolean).map(normalizeForPrefix);
   return excludePaths.some((prefix) => {
     const raw = String(prefix || "").trim();
     if (!raw) return false;
-    const clean = safeRealpath(raw).replace(/\/+$/, "");
-    return Boolean(clean) && targets.some((t) => t === clean || t.startsWith(`${clean}/`));
+    const clean = normalizeForPrefix(raw);
+    if (!clean) return false;
+    return targets.some((t) => {
+      if (t === clean) return true;
+      const rel = relative(clean, t);
+      return Boolean(rel) && !/^\.\.(?:[\\/]|$)/.test(rel) && !isAbsolute(rel);
+    });
   });
 }

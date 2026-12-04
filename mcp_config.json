@@ -1,9 +1,8 @@
 {
   "mcpServers": {
     "memory": {
-      "command": "/bin/sh",
+      "command": "node",
       "args": [
-        "${PLUGIN_ROOT}/scripts/run-node.sh",
         "${PLUGIN_ROOT}/src/mcp-server.mjs"
       ]
     }

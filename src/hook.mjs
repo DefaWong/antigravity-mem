@@ -91,6 +91,7 @@ function dispatchWorker(paths, payload, env = process.env, backend = "") {
   const child = spawn(process.execPath, [WORKER_PATH, "--payload-file", payloadFile], {
     detached: true,
     stdio: "ignore",
+    windowsHide: true,
     env,
   });
   child.unref();
@@ -592,12 +593,22 @@ async function main() {
   process.stdout.write(`${JSON.stringify(output)}\n`);
 }
 
+function normalizePathForCompare(p) {
+  return process.platform === "win32" ? p.toLowerCase() : p;
+}
+
 function isEntrypoint(metaUrl) {
   if (!process.argv[1]) return false;
   try {
-    return realpathSync(process.argv[1]) === realpathSync(fileURLToPath(metaUrl));
+    return (
+      normalizePathForCompare(realpathSync(process.argv[1])) ===
+      normalizePathForCompare(realpathSync(fileURLToPath(metaUrl)))
+    );
   } catch {
-    return resolve(process.argv[1]) === fileURLToPath(metaUrl);
+    return (
+      normalizePathForCompare(resolve(process.argv[1])) ===
+      normalizePathForCompare(fileURLToPath(metaUrl))
+    );
   }
 }
 

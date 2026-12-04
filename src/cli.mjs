@@ -1,5 +1,5 @@
 #!/usr/bin/env node
-import { chmodSync, existsSync, lstatSync, readFileSync, readlinkSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, readFileSync, readlinkSync, rmdirSync, unlinkSync } from "node:fs";
 import { mkdir, symlink } from "node:fs/promises";
 import { homedir } from "node:os";
 import { dirname, join, resolve } from "node:path";
@@ -52,8 +52,13 @@ function inspectPluginLink() {
   const st = lstatSync(PLUGIN_LINK);
   if (st.isSymbolicLink()) {
     const target = readlinkSync(PLUGIN_LINK);
+    const resolvedTarget = resolve(dirname(PLUGIN_LINK), target);
+    const installed =
+      process.platform === "win32"
+        ? resolvedTarget.toLowerCase() === REPO_ROOT.toLowerCase()
+        : resolvedTarget === REPO_ROOT;
     return {
-      installed: resolve(target) === REPO_ROOT,
+      installed,
       isSymlink: true,
       target,
     };
@@ -61,13 +66,22 @@ function inspectPluginLink() {
   return { installed: false, isSymlink: false, conflictDir: true, target: PLUGIN_LINK };
 }
 
+function removePluginLink(linkPath) {
+  if (process.platform === "win32") {
+    try {
+      rmdirSync(linkPath);
+      return;
+    } catch {
+      // fall through for file symlinks
+    }
+  }
+  unlinkSync(linkPath);
+}
+
 async function cmdInstall(flags) {
   const { paths } = loadConfig();
   await mkdir(paths.dataDir, { recursive: true, mode: 0o700 });
   await mkdir(dirname(PLUGIN_LINK), { recursive: true });
-
-  const runNode = join(REPO_ROOT, "scripts", "run-node.sh");
-  if (existsSync(runNode)) chmodSync(runNode, 0o755);
 
   const linkInfo = inspectPluginLink();
   if (linkInfo.installed) {
@@ -84,10 +98,10 @@ async function cmdInstall(flags) {
       console.error(`Existing symlink points to ${linkInfo.target}. Re-run with --force to replace.`);
       process.exit(1);
     }
-    unlinkSync(PLUGIN_LINK);
+    removePluginLink(PLUGIN_LINK);
   }
 
-  await symlink(REPO_ROOT, PLUGIN_LINK, "dir");
+  await symlink(REPO_ROOT, PLUGIN_LINK, process.platform === "win32" ? "junction" : "dir");
   console.log(`Installed plugin symlink:\n  ${PLUGIN_LINK} -> ${REPO_ROOT}`);
   console.log(`Memory data directory:\n  ${paths.dataDir}`);
   console.log("\nRestart Antigravity or start a new conversation to activate the hooks.");
@@ -99,7 +113,7 @@ function cmdUninstall() {
     console.log(`No antigravity-mem symlink found at ${PLUGIN_LINK}.`);
     return;
   }
-  unlinkSync(PLUGIN_LINK);
+  removePluginLink(PLUGIN_LINK);
   console.log(`Removed plugin symlink: ${PLUGIN_LINK}`);
   console.log("Your saved memories under ~/.antigravity-mem/ were preserved.");
 }

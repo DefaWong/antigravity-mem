@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
+import { isExcludedWorkspace } from "../src/project.mjs";
 import { buildDreamPrompt, formatTurnsWithCount, parseJsonResponse } from "../src/prompts.mjs";
 import { extractUserTurnText, redactSecrets, stripInjectedMemory, unwrapUserRequest } from "../src/redact.mjs";
 import {
@@ -195,6 +197,10 @@ test("resolveFullTranscriptPath prefers transcript_full.jsonl and resolveBrainDi
       resolveBrainDir("/Users/alice/.gemini/antigravity/brain/abc-123/.system_generated/logs/transcript.jsonl"),
       "/Users/alice/.gemini/antigravity/brain",
     );
+    assert.equal(
+      resolveBrainDir("C:\\Users\\alice\\.gemini\\antigravity\\brain\\abc-123\\.system_generated\\logs\\transcript.jsonl"),
+      "C:\\Users\\alice\\.gemini\\antigravity\\brain",
+    );
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }
@@ -291,4 +297,37 @@ test("parseJsonResponse validates schema strictly and formatTurnsWithCount / bui
   });
   assert.ok(dreamPrompt.length < 70_000, `dream prompt should stay bounded, got ${dreamPrompt.length}`);
   assert.match(dreamPrompt, /omitted due to prompt budget|truncated/);
+});
+
+test("plugin manifests invoke node directly without POSIX shell wrappers and excludePaths respects directory boundaries", () => {
+  const repoRoot = resolve(dirname(fileURLToPath(import.meta.url)), "..");
+  const mcp = JSON.parse(readFileSync(join(repoRoot, "mcp_config.json"), "utf8"));
+  assert.equal(mcp.mcpServers.memory.command, "node");
+  assert.deepEqual(mcp.mcpServers.memory.args, ["${PLUGIN_ROOT}/src/mcp-server.mjs"]);
+  assert.ok(existsSync(join(repoRoot, "src", "mcp-server.mjs")));
+
+  const hooks = JSON.parse(readFileSync(join(repoRoot, "hooks.json"), "utf8"));
+  for (const eventName of ["SessionStart", "PreInvocation", "Stop"]) {
+    const cmd = hooks["antigravity-mem"][eventName][0].command;
+    assert.match(cmd, /^node \.\/src\/hook\.mjs /);
+    assert.doesNotMatch(cmd, /\/bin\/sh|\bsh\b/);
+  }
+
+  const sidecar = JSON.parse(readFileSync(join(repoRoot, "sidecars", "worker", "sidecar.json"), "utf8"));
+  assert.equal(sidecar.command, "node");
+  assert.ok(existsSync(join(repoRoot, "sidecars", "worker", sidecar.args[0])));
+
+  const root = mkdtempSync(join(tmpdir(), "agy-auto-mem-excl-"));
+  try {
+    const secret = join(root, "secret");
+    const nested = join(secret, "nested");
+    const sibling = join(root, "secret-other");
+    mkdirSync(nested, { recursive: true });
+    mkdirSync(sibling, { recursive: true });
+    assert.equal(isExcludedWorkspace({ cwd: secret }, [secret]), true);
+    assert.equal(isExcludedWorkspace({ cwd: nested }, [secret]), true);
+    assert.equal(isExcludedWorkspace({ cwd: sibling }, [secret]), false);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

@@ -30,7 +30,7 @@ export function resolveFullTranscriptPath(transcriptPath) {
  */
 export function resolveBrainDir(transcriptPath = "", env = process.env) {
   if (transcriptPath) {
-    const match = String(transcriptPath).match(/^(.*\/brain)\/[^/]+\//);
+    const match = String(transcriptPath).match(/^(.*[/\\]brain)[/\\][^/\\]+[/\\]/);
     if (match) return match[1];
   }
   if (env.ANTIGRAVITY_APP_DATA_DIR) {

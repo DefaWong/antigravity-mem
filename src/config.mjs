@@ -63,7 +63,7 @@ export const DEFAULT_CONFIG = {
 
 export function resolveDataDir(env = process.env) {
   const override = String(env.ANTIGRAVITY_MEM_DATA_DIR || "").trim();
-  if (override) return resolve(override.replace(/^~(?=\/|$)/, homedir()));
+  if (override) return resolve(override.replace(/^~(?=[/\\]|$)/, homedir()));
   return join(homedir(), ".antigravity-mem");
 }
 

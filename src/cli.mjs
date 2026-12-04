@@ -9,6 +9,7 @@ import { loadConfig } from "./config.mjs";
 import { resolveProject } from "./project.mjs";
 import { isConversationApiAvailable } from "./runner/conversation-api.mjs";
 import { resolveExtractionDiagnostics } from "./runner/index.mjs";
+import { normalizePathCase } from "./runtime.mjs";
 import { enqueueSidecarJob, isSidecarAvailable } from "./sidecar-state.mjs";
 import { listPendingBatchesSync, readMemorySnapshot, resolveUserFileForReadSync } from "./store.mjs";
 import { processStopJob, runAutoDreamForProject } from "./worker.mjs";
@@ -53,10 +54,7 @@ function inspectPluginLink() {
   if (st.isSymbolicLink()) {
     const target = readlinkSync(PLUGIN_LINK);
     const resolvedTarget = resolve(dirname(PLUGIN_LINK), target);
-    const installed =
-      process.platform === "win32"
-        ? resolvedTarget.toLowerCase() === REPO_ROOT.toLowerCase()
-        : resolvedTarget === REPO_ROOT;
+    const installed = normalizePathCase(resolvedTarget) === normalizePathCase(REPO_ROOT);
     return {
       installed,
       isSymlink: true,

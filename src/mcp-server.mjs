@@ -5,11 +5,10 @@
  *
  * stdout is reserved strictly for newline-delimited JSON-RPC messages.
  */
-import { existsSync, realpathSync } from "node:fs";
+import { existsSync } from "node:fs";
 import { readdir, readFile, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { createInterface } from "node:readline";
-import { fileURLToPath } from "node:url";
 
 import { loadConfig } from "./config.mjs";
 import { withLock } from "./lock.mjs";
@@ -17,6 +16,7 @@ import { createLogger } from "./logger.mjs";
 import { isExcludedWorkspace, resolveProject } from "./project.mjs";
 import { redactSecrets } from "./redact.mjs";
 import { resolveExtractionDiagnostics } from "./runner/index.mjs";
+import { isEntrypoint } from "./runtime.mjs";
 import {
   appendToMemoryBody,
   assertWithinDataDir,
@@ -800,25 +800,6 @@ function startStdioServer() {
       }
     });
   });
-}
-
-function normalizePathForCompare(p) {
-  return process.platform === "win32" ? p.toLowerCase() : p;
-}
-
-function isEntrypoint(metaUrl) {
-  if (!process.argv[1]) return false;
-  try {
-    return (
-      normalizePathForCompare(realpathSync(process.argv[1])) ===
-      normalizePathForCompare(realpathSync(fileURLToPath(metaUrl)))
-    );
-  } catch {
-    return (
-      normalizePathForCompare(resolve(process.argv[1])) ===
-      normalizePathForCompare(fileURLToPath(metaUrl))
-    );
-  }
 }
 
 if (isEntrypoint(import.meta.url)) {

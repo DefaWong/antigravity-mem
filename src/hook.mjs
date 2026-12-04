@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 import { spawn } from "node:child_process";
-import { mkdirSync, realpathSync, writeFileSync } from "node:fs";
-import { dirname, join, resolve } from "node:path";
+import { mkdirSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { loadConfig } from "./config.mjs";
@@ -11,6 +11,7 @@ import { isExcludedWorkspace, resolveProject } from "./project.mjs";
 import { buildRecallBlock, loadRecallCandidates, selectRelevantSections } from "./recall.mjs";
 import { redactSecrets } from "./redact.mjs";
 import { selectBackend } from "./runner/index.mjs";
+import { isEntrypoint } from "./runtime.mjs";
 import { enqueueSidecarJob } from "./sidecar-state.mjs";
 import {
   atomicWriteJson,
@@ -591,25 +592,6 @@ async function main() {
     output = {};
   }
   process.stdout.write(`${JSON.stringify(output)}\n`);
-}
-
-function normalizePathForCompare(p) {
-  return process.platform === "win32" ? p.toLowerCase() : p;
-}
-
-function isEntrypoint(metaUrl) {
-  if (!process.argv[1]) return false;
-  try {
-    return (
-      normalizePathForCompare(realpathSync(process.argv[1])) ===
-      normalizePathForCompare(realpathSync(fileURLToPath(metaUrl)))
-    );
-  } catch {
-    return (
-      normalizePathForCompare(resolve(process.argv[1])) ===
-      normalizePathForCompare(fileURLToPath(metaUrl))
-    );
-  }
 }
 
 if (isEntrypoint(import.meta.url)) {

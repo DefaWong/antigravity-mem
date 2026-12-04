@@ -2,23 +2,14 @@ import { randomUUID } from "node:crypto";
 import { mkdir, readFile, rm, stat, utimes, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 
+import { isPidAlive } from "./runtime.mjs";
+
 function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function safeName(name) {
   return String(name || "default").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 100);
-}
-
-function isPidAlive(pid) {
-  if (!Number.isInteger(pid) || pid <= 0) return false;
-  try {
-    process.kill(pid, 0);
-    return true;
-  } catch (err) {
-    // EPERM means the process exists but is owned by another user; ESRCH means dead.
-    return err?.code === "EPERM";
-  }
 }
 
 async function readOwner(ownerFile) {

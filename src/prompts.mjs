@@ -116,10 +116,6 @@ ${formatted.text}
   return { prompt, includedCount: formatted.includedCount };
 }
 
-export function buildExtractPrompt(args) {
-  return buildExtractPromptWithMeta(args).prompt;
-}
-
 export function buildDreamPrompt({ project, snapshot }) {
   const today = new Date().toISOString().slice(0, 10);
   const topicBlocks = [];

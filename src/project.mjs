@@ -2,6 +2,8 @@ import { createHash } from "node:crypto";
 import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
+import { normalizePathCase } from "./runtime.mjs";
+
 function shortHash(value) {
   return createHash("sha256").update(String(value)).digest("hex").slice(0, 8);
 }
@@ -139,8 +141,7 @@ export function resolveProject(cwd, workspacePaths = []) {
 }
 
 function normalizeForPrefix(p) {
-  const normalized = safeRealpath(p).replace(/[\\/]+$/, "");
-  return process.platform === "win32" ? normalized.toLowerCase() : normalized;
+  return normalizePathCase(safeRealpath(p).replace(/[\\/]+$/, ""));
 }
 
 /**

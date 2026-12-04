@@ -1,8 +1,7 @@
 #!/usr/bin/env node
-import { existsSync, readdirSync, realpathSync } from "node:fs";
+import { existsSync, readdirSync } from "node:fs";
 import { mkdir, readFile, rm } from "node:fs/promises";
-import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
+import { join } from "node:path";
 
 import { loadConfig } from "./config.mjs";
 import { isInternalInvocation } from "./internal-guard.mjs";
@@ -12,6 +11,7 @@ import { isExcludedWorkspace, resolveProject } from "./project.mjs";
 import { MAX_TRANSCRIPT_CHARS, buildDreamPrompt, buildExtractPromptWithMeta, parseJsonResponse } from "./prompts.mjs";
 import { redactSecrets } from "./redact.mjs";
 import { isAbortError, recordRunnerOutcome, runExtractionModel, selectBackend } from "./runner/index.mjs";
+import { isEntrypoint } from "./runtime.mjs";
 import {
   applyMemoryPatch,
   atomicWriteJson,
@@ -790,25 +790,6 @@ async function main() {
 
   await mkdir(paths.cursorsDir, { recursive: true, mode: 0o700 });
   await processWorkerPayload(payload, { config, paths, force });
-}
-
-function normalizePathForCompare(p) {
-  return process.platform === "win32" ? p.toLowerCase() : p;
-}
-
-function isEntrypoint(metaUrl) {
-  if (!process.argv[1]) return false;
-  try {
-    return (
-      normalizePathForCompare(realpathSync(process.argv[1])) ===
-      normalizePathForCompare(realpathSync(fileURLToPath(metaUrl)))
-    );
-  } catch {
-    return (
-      normalizePathForCompare(resolve(process.argv[1])) ===
-      normalizePathForCompare(fileURLToPath(metaUrl))
-    );
-  }
 }
 
 if (isEntrypoint(import.meta.url)) {

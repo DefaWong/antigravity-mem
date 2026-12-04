@@ -1,23 +1,15 @@
 import { existsSync, mkdirSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 
+import { isPidAlive } from "./runtime.mjs";
 import { readJsonSync } from "./store.mjs";
+
+export { isPidAlive };
 
 export const SIDECAR_HEARTBEAT_INTERVAL_MS = 15_000;
 export const SIDECAR_STALE_MS = 45_000;
 export const SIDECAR_POLL_INTERVAL_MS = 2_000;
 export const SIDECAR_JOB_MAX_AGE_MS = 24 * 60 * 60 * 1000;
-
-export function isPidAlive(pid) {
-  const numeric = Number(pid);
-  if (!Number.isInteger(numeric) || numeric <= 0) return false;
-  try {
-    process.kill(numeric, 0);
-    return true;
-  } catch (err) {
-    return err?.code === "EPERM";
-  }
-}
 
 /**
  * Inspect the Sidecar worker heartbeat file (`~/.antigravity-mem/.state/sidecar.json`).

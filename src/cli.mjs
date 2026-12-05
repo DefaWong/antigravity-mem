@@ -118,7 +118,7 @@ function cmdUninstall() {
 
 async function cmdStatus(flags) {
   const { config, paths } = loadConfig();
-  const project = resolveProject(flags.cwd || process.cwd());
+  const project = resolveProject(flags.cwd || process.cwd(), [], { projectsDir: paths.projectsDir });
   const snapshot = await readMemorySnapshot(paths, project);
   const pendingBatches = listPendingBatchesSync(paths, project.key);
   const pendingTurnsCount = pendingBatches.reduce((sum, b) => sum + (b.turns?.length || 0), 0);
@@ -210,7 +210,7 @@ async function cmdStatus(flags) {
 
 async function cmdInspect(flags) {
   const { paths } = loadConfig();
-  const project = resolveProject(flags.cwd || process.cwd());
+  const project = resolveProject(flags.cwd || process.cwd(), [], { projectsDir: paths.projectsDir });
   const snapshot = await readMemorySnapshot(paths, project);
 
   console.log(`=== User Memory (${resolveUserFileForReadSync(paths) || paths.userFile}) ===`);
@@ -231,7 +231,7 @@ async function cmdInspect(flags) {
 
 async function cmdDream(flags) {
   const { config, paths } = loadConfig();
-  const project = resolveProject(flags.cwd || process.cwd());
+  const project = resolveProject(flags.cwd || process.cwd(), [], { projectsDir: paths.projectsDir });
   if (!isConversationApiAvailable(process.env) && isSidecarAvailable(paths)) {
     const jobFile = enqueueSidecarJob(paths, {
       mode: "dream",

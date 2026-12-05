@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 import { loadConfig } from "./config.mjs";
 import { isInternalInvocation } from "./internal-guard.mjs";
 import { createLogger } from "./logger.mjs";
-import { isExcludedWorkspace, resolveProject } from "./project.mjs";
+import { USER_SCOPE_KEY, isExcludedWorkspace, resolveProject } from "./project.mjs";
 import { buildRecallBlock, loadRecallCandidates, selectRelevantSections } from "./recall.mjs";
 import { redactSecrets } from "./redact.mjs";
 import { selectBackend } from "./runner/index.mjs";
@@ -35,7 +35,13 @@ import {
   readTranscriptSync,
   readTranscriptTailSync,
 } from "./transcript.mjs";
-import { cursorPathFor, shouldTriggerExtraction, sweepStaleProjectCursors } from "./worker.mjs";
+import {
+  backfillPrecedingContextIfNeeded,
+  cursorPathFor,
+  hasExplicitRememberIntent,
+  shouldTriggerExtraction,
+  sweepStaleProjectCursors,
+} from "./worker.mjs";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKER_PATH = join(__dirname, "worker.mjs");
@@ -118,14 +124,17 @@ export async function handleHookEvent(
     return {};
   }
 
-  const project = resolveProject(input?.cwd, input?.workspacePaths);
+  const project = resolveProject(input?.cwd, input?.workspacePaths, { projectsDir: paths.projectsDir });
+  const userOnly = !project;
+  const scopeKey = project?.key || USER_SCOPE_KEY;
+  const projectKeyForLog = project ? project.key : null;
   if (isExcludedWorkspace(project, config.excludePaths)) {
     return {};
   }
 
   if (event === "session-start") {
     const headlessBackend = detectBackend(config, env, paths);
-    let pendingBatches = listPendingBatchesSync(paths, project.key);
+    let pendingBatches = listPendingBatchesSync(paths, scopeKey);
     let pendingDrainDispatched = false;
 
     if (headlessBackend && pendingBatches.length > 0) {
@@ -137,26 +146,50 @@ export async function handleHookEvent(
           mode: "drain-pending",
           conversationId: input?.conversationId || "",
           transcriptPath: input?.transcriptPath || "",
-          cwd: input?.cwd || project.cwd,
-          workspacePaths: input?.workspacePaths,
+          cwd: project ? input?.cwd || project.cwd : "",
+          workspacePaths: project ? input?.workspacePaths : [],
+          ...(userOnly ? { userOnly: true } : {}),
         },
         env,
         headlessBackend,
       );
       pendingDrainDispatched = true;
     } else {
-      await prunePendingBatches(paths, project.key, config);
+      await prunePendingBatches(paths, scopeKey, config);
       if (pendingBatches.length > 0) {
-        pendingBatches = listPendingBatchesSync(paths, project.key);
+        pendingBatches = listPendingBatchesSync(paths, scopeKey);
       }
     }
 
-    const dreamThresholdMet = Boolean(isDreamDueSync(paths, project, config));
+    // When a workspace session sees an active headless backend, also drain any offline global `_user` backlog
+    // independently so preferences queued in earlier projectless sessions do not wait for another projectless chat.
+    let userPendingDrainDispatched = false;
+    if (!userOnly && headlessBackend) {
+      const userPendingBatches = listPendingBatchesSync(paths, USER_SCOPE_KEY);
+      if (userPendingBatches.length > 0) {
+        spawnWorker(
+          paths,
+          {
+            mode: "drain-pending",
+            conversationId: input?.conversationId || "",
+            transcriptPath: input?.transcriptPath || "",
+            cwd: "",
+            workspacePaths: [],
+            userOnly: true,
+          },
+          env,
+          headlessBackend,
+        );
+        userPendingDrainDispatched = true;
+      }
+    }
+
+    const dreamThresholdMet = Boolean(!userOnly && isDreamDueSync(paths, project, config));
 
     // When a headless backend is active and Auto Dream is due (with no queued pending batches blocking it),
     // dispatch a silent standalone background dream job so projects saved proactively via MCP never starve Auto Dream.
     const headlessDreamDispatched = Boolean(
-      headlessBackend && config.dreamEnabled !== false && dreamThresholdMet && pendingBatches.length === 0,
+      !userOnly && headlessBackend && config.dreamEnabled !== false && dreamThresholdMet && pendingBatches.length === 0,
     );
     if (headlessDreamDispatched) {
       spawnWorker(
@@ -177,7 +210,7 @@ export async function handleHookEvent(
     const pendingTurnsCount = showPendingHint
       ? pendingBatches.reduce((sum, b) => sum + (Array.isArray(b.turns) ? b.turns.length : 0), 0)
       : 0;
-    const rawDreamDue = Boolean(!headlessBackend && config.dreamHintOnSessionStart && dreamThresholdMet);
+    const rawDreamDue = Boolean(!userOnly && !headlessBackend && config.dreamHintOnSessionStart && dreamThresholdMet);
     const dreamDue = pendingBatches.length > 0 ? false : rawDreamDue;
     const block = buildInjectionBlock(paths, project, config.inject, {
       dreamDue,
@@ -188,10 +221,12 @@ export async function handleHookEvent(
     });
 
     await logger.info("session_start", {
-      projectKey: project.key,
+      projectKey: projectKeyForLog,
+      ...(userOnly ? { scope: "user" } : {}),
       injected: Boolean(block),
       headlessBackend: headlessBackend || null,
       ...(pendingDrainDispatched ? { pendingDrainDispatched: true } : {}),
+      ...(userPendingDrainDispatched ? { userPendingDrainDispatched: true } : {}),
       ...(headlessDreamDispatched ? { dreamDispatchedHeadless: true } : {}),
       dreamDue,
       ...(rawDreamDue && pendingBatches.length > 0 ? { dreamDeferredByPending: true } : {}),
@@ -209,7 +244,8 @@ export async function handleHookEvent(
     const cursorFile = cursorPathFor(paths, input.conversationId);
     let cursor = readJsonSync(cursorFile, {
       conversationId: input.conversationId,
-      projectKey: project.key,
+      projectKey: projectKeyForLog,
+      scope: userOnly ? "user" : "project",
       lastStep: -1,
       lastCheckpoint: null,
       lastStopAt: 0,
@@ -230,16 +266,17 @@ export async function handleHookEvent(
         const block = buildInjectionBlock(paths, project, config.inject);
         if (block) blocks.push(block);
         await logger.info("compaction_reinject", {
-          projectKey: project.key,
+          projectKey: projectKeyForLog,
+          ...(userOnly ? { scope: "user" } : {}),
           checkpoint,
           injected: Boolean(block),
         });
       }
     }
 
-    // 2. Once per explicit user request: background-save notices + zero-model relevant topic recall.
+    // 2. Once per explicit user request: background-save notices + zero-model relevant topic recall (project sessions only).
     const recallCfg = config.recall || {};
-    const wantsRecall = recallCfg.enabled !== false;
+    const wantsRecall = !userOnly && recallCfg.enabled !== false;
     const wantsNotices = config.notifyBackgroundSaves === true;
 
     if (wantsRecall || wantsNotices) {
@@ -252,19 +289,20 @@ export async function handleHookEvent(
         cursorChanged = true;
 
         if (wantsNotices) {
-          const notices = await consumeBackgroundSaveNotices(paths, project.key);
+          const notices = await consumeBackgroundSaveNotices(paths, scopeKey);
           const noticeBlock = buildBackgroundSaveNoticeBlock(project, notices);
           if (noticeBlock) {
             blocks.push(noticeBlock);
             await logger.info("background_save_notice", {
-              projectKey: project.key,
+              projectKey: projectKeyForLog,
+              ...(userOnly ? { scope: "user" } : {}),
               conversationId: input.conversationId,
               notices: notices.length,
             });
           }
         }
 
-        if (wantsRecall) {
+        if (wantsRecall && project) {
           const startedAt = performance.now();
           const already = new Set(Array.isArray(cursor.recalledIds) ? cursor.recalledIds : []);
           const candidates = loadRecallCandidates(getProjectPaths(paths, project.key).topicsDir);
@@ -293,7 +331,11 @@ export async function handleHookEvent(
     }
 
     if (cursorChanged) {
-      await atomicWriteJson(cursorFile, { ...cursor, updatedAt: Date.now() }, { dataDir: paths.dataDir });
+      await atomicWriteJson(
+        cursorFile,
+        { ...cursor, projectKey: projectKeyForLog, scope: userOnly ? "user" : "project", updatedAt: Date.now() },
+        { dataDir: paths.dataDir },
+      );
     }
     return injectEnvelope(blocks.join("\n\n"));
   }
@@ -305,7 +347,8 @@ export async function handleHookEvent(
     const cursorFile = cursorPathFor(paths, input.conversationId);
     const cursor = readJsonSync(cursorFile, {
       conversationId: input.conversationId,
-      projectKey: project.key,
+      projectKey: projectKeyForLog,
+      scope: userOnly ? "user" : "project",
       lastStep: -1,
       lastCheckpoint: null,
       lastStopAt: 0,
@@ -322,7 +365,8 @@ export async function handleHookEvent(
           cursorFile,
           {
             ...cursor,
-            projectKey: project.key,
+            projectKey: projectKeyForLog,
+            scope: userOnly ? "user" : "project",
             lastStep,
             lastStopAt: now,
             updatedAt: now,
@@ -350,16 +394,79 @@ export async function handleHookEvent(
 
     // Inspect MCP `memory_write` activity since `prevLastStep`:
     // - A pending-batch drain (`clearPending=true`, e.g. from `/memory-sync`) archives PRIOR turns and must NEVER
-    //   mark the current turn's own project work as already saved.
-    // - A direct user-only write (`scope="user"`) must not suppress project extraction or wipe project pendingTurns.
-    // - A direct project/topic write uses `lastDirectProjectWriteStep` as its boundary and skips redundant
-    //   extraction only when no substantial work happened after it and no earlier unsaved `cursor.pendingTurns` remain.
+    //   mark the current turn's own work as already saved.
+    // - In projectless (user-only) sessions, a direct `scope="user"` write already covers the turn unless another
+    //   explicit remember request followed it or earlier unsaved `cursor.pendingTurns` remain.
+    // - In project sessions, a direct user-only write (`scope="user"`) must not suppress project extraction; a
+    //   direct project/topic write skips redundant extraction only when no substantial post-write work remains.
     const writes = analyzeMemoryWritesSince(jsonl, prevLastStep);
     const deepWorkSteps = Math.max(1, Number(config.deepWorkSteps || 10));
     const existingPending = Array.isArray(cursor.pendingTurns) ? cursor.pendingTurns : [];
     const headlessBackend = detectBackend(config, env, paths);
 
-    if (writes.wroteDirectProjectOrTopic) {
+    if (userOnly) {
+      if (writes.wroteDirectUser) {
+        const writeBoundary =
+          writes.lastDirectUserWriteStep >= 0 ? writes.lastDirectUserWriteStep : writes.lastDirectWriteStep;
+        const postWrite = extractIncrementalTurns(jsonl, writeBoundary, { includeTools });
+        const hasPostRemember =
+          postWrite.turns.some((t) => t.role === "user") && hasExplicitRememberIntent(postWrite.turns);
+
+        if (!hasPostRemember && existingPending.length === 0) {
+          await atomicWriteJson(
+            cursorFile,
+            {
+              ...cursor,
+              projectKey: null,
+              scope: "user",
+              lastStep,
+              lastStopAt: now,
+              pendingStepDelta: 0,
+              pendingTurns: [],
+              updatedAt: now,
+            },
+            { dataDir: paths.dataDir },
+          );
+          const backlogCount = headlessBackend ? listPendingBatchesSync(paths, scopeKey).length : 0;
+          let pendingDrainDispatched = false;
+          if (headlessBackend && backlogCount > 0) {
+            spawnWorker(
+              paths,
+              {
+                mode: "drain-pending",
+                conversationId: input.conversationId,
+                transcriptPath: input.transcriptPath,
+                cwd: "",
+                workspacePaths: [],
+                userOnly: true,
+              },
+              env,
+              headlessBackend,
+            );
+            pendingDrainDispatched = true;
+          }
+          await logger.info("stop_already_saved_via_mcp", {
+            projectKey: null,
+            scope: "user",
+            conversationId: input.conversationId,
+            scopes: writes.scopes,
+            ...(pendingDrainDispatched ? { pendingDrainDispatched: true } : {}),
+          });
+          return {};
+        }
+
+        if (hasPostRemember) {
+          newTurns = postWrite.turns;
+          matchedPriorBgTask = postWrite.matchedPriorBgTask;
+          matchedPriorBgUser = postWrite.matchedPriorBgUser || matchedPriorBgUser;
+          stepDelta = Math.max(0, lastStep - writeBoundary);
+        } else {
+          newTurns = [];
+          matchedPriorBgTask = false;
+          stepDelta = 0;
+        }
+      }
+    } else if (writes.wroteDirectProjectOrTopic) {
       await recordSessionActivity(paths, project, input.conversationId, { extracted: false });
       const writeBoundary =
         writes.lastDirectProjectWriteStep >= 0 ? writes.lastDirectProjectWriteStep : writes.lastDirectWriteStep;
@@ -376,6 +483,7 @@ export async function handleHookEvent(
           {
             ...cursor,
             projectKey: project.key,
+            scope: "project",
             lastStep,
             lastStopAt: now,
             pendingStepDelta: 0,
@@ -463,23 +571,33 @@ export async function handleHookEvent(
       content: redactSecrets(String(t.content || "")),
       capturedAt: now,
     }));
-    const pendingTurns = [...existingPending, ...stampedNew];
+    // In projectless sessions, ordinary turns without explicit remember intent are never accumulated;
+    // when an explicit remember turn references earlier context ("Remember that for next time." / "记一下刚才说的"),
+    // backfill the immediately preceding exchange on demand from the transcript without accumulating routine turns.
+    let newTurnsToQueue =
+      userOnly && !hasExplicitRememberIntent(stampedNew) ? [] : stampedNew;
+    if (userOnly && newTurnsToQueue.length > 0) {
+      newTurnsToQueue = backfillPrecedingContextIfNeeded(newTurnsToQueue, existingPending, jsonl, prevLastStep, now);
+    }
+    const pendingTurns = [...existingPending, ...newTurnsToQueue];
     const gate = shouldTriggerExtraction({
       newTurns: stampedNew,
-      pendingTurns,
+      pendingTurns: userOnly ? [...existingPending, ...stampedNew] : pendingTurns,
       config,
       stepDelta: effectiveStepDelta,
       force: false,
+      userOnly,
       now,
     });
 
     if (!gate.run) {
-      const hasAnyUserTurn = pendingTurns.some((t) => t.role === "user");
+      const hasAnyUserTurn = !userOnly && pendingTurns.some((t) => t.role === "user");
       await atomicWriteJson(
         cursorFile,
         {
           ...cursor,
-          projectKey: project.key,
+          projectKey: projectKeyForLog,
+          scope: userOnly ? "user" : "project",
           lastStep,
           lastStopAt: now,
           pendingStepDelta: hasAnyUserTurn ? effectiveStepDelta : 0,
@@ -488,18 +606,19 @@ export async function handleHookEvent(
         },
         { dataDir: paths.dataDir },
       );
-      await logger.debug("stop_accumulating", {
-        projectKey: project.key,
+      await logger.debug(userOnly ? "stop_skipped_projectless" : "stop_accumulating", {
+        projectKey: projectKeyForLog,
+        ...(userOnly ? { scope: "user" } : {}),
         conversationId: input.conversationId,
-        pendingCount: pendingTurns.length,
-        stepDelta: effectiveStepDelta,
+        pendingCount: hasAnyUserTurn ? pendingTurns.length : 0,
+        stepDelta: userOnly ? 0 : effectiveStepDelta,
         reason: gate.reason,
       });
       return {};
     }
 
-    // Sweep any stale unextracted turns from older idle conversations of the same project.
-    const sweptTurns = await sweepStaleProjectCursors(paths, project.key, input.conversationId, config, now);
+    // Sweep any stale unextracted turns from older idle conversations of the same project (or prior failed projectless remember turns).
+    const sweptTurns = await sweepStaleProjectCursors(paths, scopeKey, input.conversationId, config, now);
     const allPendingTurns = [...sweptTurns, ...pendingTurns];
 
     // Route 1: Built-in Sidecar (or direct ConversationService env) -> silent background worker
@@ -509,10 +628,11 @@ export async function handleHookEvent(
         cursorFile,
         {
           ...cursor,
-          projectKey: project.key,
+          projectKey: projectKeyForLog,
+          scope: userOnly ? "user" : "project",
           lastStep,
           lastStopAt: now,
-          pendingStepDelta: effectiveStepDelta,
+          pendingStepDelta: userOnly ? 0 : effectiveStepDelta,
           pendingTurns: allPendingTurns,
           updatedAt: now,
         },
@@ -524,15 +644,17 @@ export async function handleHookEvent(
         {
           conversationId: input.conversationId,
           transcriptPath: input.transcriptPath,
-          cwd: input.cwd || project.cwd,
-          workspacePaths: input.workspacePaths,
+          cwd: project ? input.cwd || project.cwd : "",
+          workspacePaths: project ? input.workspacePaths : [],
+          ...(userOnly ? { userOnly: true } : {}),
           terminationReason: input.terminationReason,
         },
         env,
         headlessBackend,
       );
       await logger.info("stop_dispatched_worker", {
-        projectKey: project.key,
+        projectKey: projectKeyForLog,
+        ...(userOnly ? { scope: "user" } : {}),
         conversationId: input.conversationId,
         backend: headlessBackend,
         dispatchMode: headlessBackend === "sidecar" ? "sidecar_queue" : "detached_worker",
@@ -559,7 +681,8 @@ export async function handleHookEvent(
       cursorFile,
       {
         ...cursor,
-        projectKey: project.key,
+        projectKey: projectKeyForLog,
+        scope: userOnly ? "user" : "project",
         lastStep,
         lastStopAt: now,
         pendingStepDelta: 0,
@@ -569,7 +692,8 @@ export async function handleHookEvent(
       { dataDir: paths.dataDir },
     );
     await logger.info("stop_queued_pending_only", {
-      projectKey: project.key,
+      projectKey: projectKeyForLog,
+      ...(userOnly ? { scope: "user" } : {}),
       conversationId: input.conversationId,
       batchId,
       trigger: gate.reason,

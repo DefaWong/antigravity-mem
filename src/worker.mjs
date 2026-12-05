@@ -7,7 +7,7 @@ import { loadConfig } from "./config.mjs";
 import { isInternalInvocation } from "./internal-guard.mjs";
 import { withLock } from "./lock.mjs";
 import { createLogger } from "./logger.mjs";
-import { isExcludedWorkspace, resolveProject } from "./project.mjs";
+import { USER_SCOPE_KEY, isExcludedWorkspace, resolveProject } from "./project.mjs";
 import { MAX_TRANSCRIPT_CHARS, buildDreamPrompt, buildExtractPromptWithMeta, parseJsonResponse } from "./prompts.mjs";
 import { redactSecrets } from "./redact.mjs";
 import { isAbortError, recordRunnerOutcome, runExtractionModel, selectBackend } from "./runner/index.mjs";
@@ -27,13 +27,34 @@ import {
   savePendingExtract,
   selectPendingBatchesForBackground,
 } from "./store.mjs";
-import { extractIncrementalTurns, readOpeningUserPromptSync, resolveFullTranscriptPath } from "./transcript.mjs";
+import {
+  extractIncrementalTurns,
+  extractPrecedingUserExchange,
+  readOpeningUserPromptSync,
+  resolveFullTranscriptPath,
+} from "./transcript.mjs";
 
-// Explicit "persist this" cues only. A bare "always use" / "never use" inside ordinary technical discussion
-// ("never use var here") is not a remember request; it must open a sentence as an instruction, or come with a
-// standing-scope phrase such as "from now on".
-const REMEMBER_INTENT_RE =
-  /记住|记一下|记下来|以后都|以后不要|别忘了|我的偏好|remember\s+(?:this|that)|don'?t\s+forget|save\s+(?:this\s+)?to\s+memory|keep\s+in\s+mind|from\s+now\s+on|going\s+forward|(?:^|[.!?。！？\n]\s*)(?:please\s+)?(?:always|never)\s+use\b/i;
+// Explicit "persist this" cues only. Distinguishes imperative/polite instructions to remember
+// ("Remember: I prefer brief answers.", "记住：...") from ordinary questions about memorizing
+// ("What is the best way to remember this formula?", "怎么记住这个公式？") and mid-sentence technical notes.
+const CJK_EXPLICIT_CUE_RE =
+  /记一下|记下来|以后都|以后不要|别忘了|我的偏好|保存到记忆|存到记忆|写入记忆|记到记忆|记进记忆/;
+const CJK_JIZHU_RE = /记住/;
+const CJK_NON_IMPERATIVE_JIZHU_RE =
+  /(?:怎么|如何|怎样|哪[种个]方式|有什么办法|很难|不好|容易|无法|难以).{0,8}记住|你(?:还)?记住/;
+
+const EN_EXPLICIT_REMEMBER_RE =
+  /(?:^|[.!?\n;]\s*|(?:,\s*)?\b(?:and|so|also|btw)\s+)(?:(?:can|could|would|will)\s+you\s+|i\s+want\s+you\s+to\s+|make\s+sure\s+(?:you\s+|to\s+)?)?(?:please\s+)?(?:(?:(?:always|also)\s+)?remember(?:\s*[:,]|\s+(?:this|that|to|i\b|my\b|we\b|our\b|for\b|always\b|never\b))|(?:do\s+not|don'?t)\s+forget(?:\s*[:,]|\s+(?:this|that|to|i\b|my\b|about\b))|(?:save|store|add|write|put|record)\s+(?:this\s+|that\s+|it\s+)?(?:to|in|into)\s+(?:your\s+)?memory\b|keep\s+(?:this\s+|that\s+|it\s+)?in\s+mind\b|(?:always|never)\s+use\b)/i;
+
+const EN_STANDING_SCOPE_RE =
+  /(?:^|[.!?\n;,]\s*)(?:from\s+now\s+on|going\s+forward|in\s+future\s+(?:sessions|chats|conversations))\b/i;
+
+const BACKREF_RE =
+  /(?:刚才|刚刚|上面|上文|前面|之前|上一轮|上条|这条|那条|这点|这一点|这个|那个|上述|\b(?:this|that|it|above|earlier|previous|preceding|before|what\s+i\s+(?:just\s+)?(?:said|mentioned|told)|my\s+(?:preference|habit|style|rule)s?)\b)/i;
+const INLINE_PAYLOAD_AFTER_COLON_RE =
+  /(?:记住|记一下|记下来|remember(?:\s+(?:this|that))?|don'?t\s+forget|save(?:\s+(?:this|that))?\s+to\s+memory)\s*[:：—–-]\s*\S.{8,}/i;
+const STRIP_REMEMBER_CUE_RE =
+  /(?:请|帮我|帮忙)?(?:记住|记一下|记下来|以后都|以后不要|别忘了|保存到记忆|存到记忆|写入记忆|remember(?:\s+(?:this|that|it|for\s+next\s+time))?|(?:do\s+not|don'?t)\s+forget(?:\s+(?:this|that|it))?|(?:save|store|add|write|put|record)(?:\s+(?:this|that|it))?\s+(?:to|in|into)\s+(?:your\s+)?memory|keep(?:\s+(?:this|that|it))?\s+in\s+mind|for\s+next\s+time|(?:can|could|would|will)\s+you|please|thanks?|thank\s+you)/gi;
 
 export function safeId(value) {
   return String(value || "unknown").replace(/[^a-zA-Z0-9._-]/g, "_").slice(0, 120);
@@ -72,8 +93,57 @@ async function writeCursor(paths, cursorFile, data, known = null) {
   await atomicWriteJson(cursorFile, merged, { dataDir: paths.dataDir });
 }
 
+export function isExplicitRememberText(rawText) {
+  const cleaned = String(rawText || "").replace(/```[\s\S]*?```/g, " ").trim();
+  if (!cleaned) return false;
+  if (CJK_EXPLICIT_CUE_RE.test(cleaned)) return true;
+  if (EN_STANDING_SCOPE_RE.test(cleaned)) return true;
+
+  const segments = cleaned.split(/(?<=[.!?。！？\n])\s*/);
+  for (const rawSeg of segments) {
+    const seg = rawSeg.trim();
+    if (!seg) continue;
+    if (CJK_JIZHU_RE.test(seg) && !CJK_NON_IMPERATIVE_JIZHU_RE.test(seg)) return true;
+    if (EN_EXPLICIT_REMEMBER_RE.test(seg)) return true;
+  }
+  return false;
+}
+
 export function hasExplicitRememberIntent(turns) {
-  return (turns || []).some((t) => t.role === "user" && REMEMBER_INTENT_RE.test(String(t.content || "")));
+  return (turns || []).some((t) => t.role === "user" && isExplicitRememberText(t.content));
+}
+
+export function needsPrecedingTurnContext(turns) {
+  const userTexts = (turns || []).filter((t) => t.role === "user").map((t) => String(t.content || "").trim());
+  if (userTexts.length === 0) return false;
+  return userTexts.some((text) => {
+    if (INLINE_PAYLOAD_AFTER_COLON_RE.test(text)) return false;
+    if (BACKREF_RE.test(text)) return true;
+    const residual = text.replace(STRIP_REMEMBER_CUE_RE, "").replace(/[\s,.!?;:，。！？；："'`~()（）]+/g, "");
+    return residual.length < 12;
+  });
+}
+
+export function backfillPrecedingContextIfNeeded(newTurns, existingPending, jsonl, prevLastStep, now = Date.now()) {
+  if (!Array.isArray(newTurns) || newTurns.length === 0) return newTurns;
+  const firstNewStep = Number(newTurns[0]?.stepIndex);
+  const boundary = Number.isInteger(firstNewStep) ? firstNewStep - 1 : prevLastStep;
+  if (!Number.isInteger(boundary) || boundary < 0) return newTurns;
+  if (newTurns.filter((t) => t.role === "user").length > 1) return newTurns;
+  if (!needsPrecedingTurnContext(newTurns)) return newTurns;
+
+  const prior = extractPrecedingUserExchange(jsonl, boundary);
+  if (prior.length === 0) return newTurns;
+
+  const seen = new Set([...(existingPending || []), ...newTurns].map((t) => `${t?.role}\u0000${t?.stepIndex}`));
+  const stampedPrior = prior
+    .filter((t) => !seen.has(`${t.role}\u0000${t.stepIndex}`))
+    .map((t) => ({
+      ...t,
+      content: redactSecrets(String(t.content || "")),
+      capturedAt: now,
+    }));
+  return stampedPrior.length > 0 ? [...stampedPrior, ...newTurns] : newTurns;
 }
 
 export function shouldTriggerExtraction({
@@ -82,6 +152,7 @@ export function shouldTriggerExtraction({
   config,
   stepDelta = 0,
   force = false,
+  userOnly = false,
   now = Date.now(),
 }) {
   if (pendingTurns.length === 0) return { run: false, reason: "no_pending_turns" };
@@ -89,6 +160,9 @@ export function shouldTriggerExtraction({
   // Check both newTurns and already-queued pendingTurns so explicit remember intent survives retries/sweeps.
   if (hasExplicitRememberIntent(newTurns) || hasExplicitRememberIntent(pendingTurns)) {
     return { run: true, reason: "explicit_remember_intent" };
+  }
+  if (userOnly) {
+    return { run: false, reason: "user_only_requires_explicit_remember" };
   }
 
   const userTurns = pendingTurns.filter((t) => t.role === "user").length;
@@ -132,12 +206,19 @@ export async function sweepStaleProjectCursors(paths, projectKey, currentConvers
     return [];
   }
 
+  const isUserScope = projectKey === USER_SCOPE_KEY;
   for (const file of files) {
     if (file === `${currentSafe}.json`) continue;
     const filePath = join(paths.cursorsDir, file);
     const cur = readJsonSync(filePath, null);
-    if (!cur || cur.projectKey !== projectKey) continue;
+    if (!cur) continue;
+    if (isUserScope) {
+      if (!(cur.projectKey === null && cur.scope === "user")) continue;
+    } else if (cur.projectKey !== projectKey) {
+      continue;
+    }
     if (!Array.isArray(cur.pendingTurns) || cur.pendingTurns.length === 0) continue;
+    if (isUserScope && !hasExplicitRememberIntent(cur.pendingTurns)) continue;
     const updatedAt = Number(cur.updatedAt || cur.lastStopAt || 0);
     if (updatedAt > 0 && now - updatedAt < staleMs) continue;
 
@@ -187,6 +268,10 @@ export async function runAutoDreamForProject(
   { config, paths, env = process.env, sourceTranscriptPath = "", force = false, runModel = runExtractionModel, signal = null } = {},
 ) {
   const logger = createLogger(paths.logFile, "worker:dream", { debug: config.debug });
+
+  if (!project) {
+    return { status: "skipped", reason: "no_project_workspace" };
+  }
 
   if (isExcludedWorkspace(project, config.excludePaths)) {
     return { status: "skipped", reason: "excluded_workspace" };
@@ -291,7 +376,12 @@ export async function processStopJob(
     return { status: "skipped", reason: "internal_session" };
   }
 
-  const project = resolveProject(payload.cwd, payload.workspacePaths);
+  const project = payload?.userOnly
+    ? null
+    : resolveProject(payload?.cwd, payload?.workspacePaths, { projectsDir: paths.projectsDir });
+  const userOnly = !project;
+  const scopeKey = project?.key || USER_SCOPE_KEY;
+  const projectKeyForLog = project ? project.key : null;
   if (isExcludedWorkspace(project, config.excludePaths)) {
     return { status: "skipped", reason: "excluded_workspace" };
   }
@@ -300,7 +390,8 @@ export async function processStopJob(
     const cursorFile = cursorPathFor(paths, conversationId);
     const cursor = readJsonSync(cursorFile, {
       conversationId,
-      projectKey: project.key,
+      projectKey: projectKeyForLog,
+      scope: userOnly ? "user" : "project",
       lastStep: -1,
       lastCheckpoint: null,
       pendingStepDelta: 0,
@@ -322,7 +413,13 @@ export async function processStopJob(
       content: redactSecrets(String(t.content || "")),
       capturedAt: now,
     }));
-    let pendingTurns = [...(Array.isArray(cursor.pendingTurns) ? cursor.pendingTurns : []), ...stampedNew];
+    const existingPending = Array.isArray(cursor.pendingTurns) ? cursor.pendingTurns : [];
+    let newTurnsToQueue =
+      userOnly && !force && !hasExplicitRememberIntent(stampedNew) ? [] : stampedNew;
+    if (userOnly && newTurnsToQueue.length > 0) {
+      newTurnsToQueue = backfillPrecedingContextIfNeeded(newTurnsToQueue, existingPending, jsonl, prevLastStep, now);
+    }
+    let pendingTurns = [...existingPending, ...newTurnsToQueue];
     // Every pending turn this run knows about; anything else that shows up on disk came from a later Stop hook.
     const known = new Set(pendingTurns.map(turnKey));
     const saveCursor = (data) => writeCursor(paths, cursorFile, data, known);
@@ -330,27 +427,30 @@ export async function processStopJob(
     let updatedCursor = {
       ...cursor,
       conversationId,
-      projectKey: project.key,
+      projectKey: projectKeyForLog,
+      scope: userOnly ? "user" : "project",
       lastStep,
-      pendingStepDelta: effectiveStepDelta,
+      pendingStepDelta: userOnly ? 0 : effectiveStepDelta,
       pendingTurns,
       updatedAt: now,
     };
 
     const gate = shouldTriggerExtraction({
       newTurns: stampedNew,
-      pendingTurns,
+      pendingTurns: userOnly && !force ? [...existingPending, ...stampedNew] : pendingTurns,
       config,
       stepDelta: effectiveStepDelta,
       force,
+      userOnly,
       now,
     });
     if (!gate.run) {
       await saveCursor(updatedCursor);
       await logger.debug("extract_deferred", {
-        projectKey: project.key,
+        projectKey: projectKeyForLog,
+        ...(userOnly ? { scope: "user" } : {}),
         conversationId,
-        newTurns: stampedNew.length,
+        newTurns: newTurnsToQueue.length,
         pendingCount: pendingTurns.length,
         reason: gate.reason,
       });
@@ -360,7 +460,7 @@ export async function processStopJob(
     // Queued pending batches (accumulated while the Sidecar was offline or its circuit was open)
     // ride along with this background run and are persisted in the cursor before removal so retries are safe.
     const usedChars = pendingTurns.reduce((sum, t) => sum + Math.min(4000, String(t.content || "").length) + 20, 0);
-    const backlog = selectPendingBatchesForBackground(paths, project.key, config, {
+    const backlog = selectPendingBatchesForBackground(paths, scopeKey, config, {
       maxChars: MAX_TRANSCRIPT_CHARS - usedChars,
     });
     if (backlog.turns.length > 0) {
@@ -373,9 +473,10 @@ export async function processStopJob(
       pendingTurns = [...pendingTurns, ...adopted];
       updatedCursor = { ...updatedCursor, pendingTurns };
       await saveCursor(updatedCursor);
-      await clearPendingExtract(paths, project.key, backlog.batchIds).catch(() => {});
+      await clearPendingExtract(paths, scopeKey, backlog.batchIds).catch(() => {});
       await logger.info("extract_adopted_pending", {
-        projectKey: project.key,
+        projectKey: projectKeyForLog,
+        ...(userOnly ? { scope: "user" } : {}),
         conversationId,
         batchIds: backlog.batchIds,
         turns: adopted.length,
@@ -400,7 +501,8 @@ export async function processStopJob(
       );
       await saveCursor({ ...updatedCursor, pendingTurns: [], pendingStepDelta: 0 });
       await logger.warn("extract_queued_pending_fallback", {
-        projectKey: project.key,
+        projectKey: projectKeyForLog,
+        ...(userOnly ? { scope: "user" } : {}),
         conversationId,
         backend: backend || "",
         batchId,
@@ -441,7 +543,8 @@ export async function processStopJob(
       // Preserve redacted pendingTurns and cursor progress so a later Stop retries cleanly.
       await saveCursor(updatedCursor);
       await logger.error("extract_runner_failed", err, {
-        projectKey: project.key,
+        projectKey: projectKeyForLog,
+        ...(userOnly ? { scope: "user" } : {}),
         conversationId,
         pendingCount: pendingTurns.length,
       });
@@ -450,14 +553,18 @@ export async function processStopJob(
 
     let patch;
     try {
-      patch = parseJsonResponse(result.output, { additiveOnly: true });
+      patch = parseJsonResponse(result.output, { additiveOnly: true, userOnly });
     } catch (err) {
       const errMessage = err?.message || String(err);
       await recordRunnerOutcome(paths, result.backend, { ok: false, error: `parse failed: ${errMessage}` });
       const queued = await maybeQueuePendingFallback(result.backend, errMessage);
       if (queued) return queued;
       await saveCursor(updatedCursor);
-      await logger.error("extract_parse_failed", err, { projectKey: project.key, conversationId });
+      await logger.error("extract_parse_failed", err, {
+        projectKey: projectKeyForLog,
+        ...(userOnly ? { scope: "user" } : {}),
+        conversationId,
+      });
       return { status: "parse_failed", error: errMessage };
     }
 
@@ -470,7 +577,8 @@ export async function processStopJob(
         // An intervening edit modified a target memory file while the model ran; keep pendingTurns for retry.
         await saveCursor(updatedCursor);
         await logger.warn("extract_conflict_retry_later", {
-          projectKey: project.key,
+          projectKey: projectKeyForLog,
+          ...(userOnly ? { scope: "user" } : {}),
           conversationId,
           conflicts: applied.conflicts,
         });
@@ -488,7 +596,7 @@ export async function processStopJob(
     await saveCursor({
       ...updatedCursor,
       pendingTurns: remainingTurns,
-      pendingStepDelta: remainingTurns.length > 0 ? effectiveStepDelta : 0,
+      pendingStepDelta: !userOnly && remainingTurns.length > 0 ? effectiveStepDelta : 0,
       lastExtractedAt: now,
     });
 
@@ -498,7 +606,8 @@ export async function processStopJob(
     }
 
     await logger.info("extract_completed", {
-      projectKey: project.key,
+      projectKey: projectKeyForLog,
+      ...(userOnly ? { scope: "user" } : {}),
       conversationId,
       backend: result.backend,
       trigger: gate.reason,
@@ -507,6 +616,7 @@ export async function processStopJob(
       noop: patch.noop,
       reason: patch.reason,
       ...(patch.ignoredRewrite ? { ignoredRewrite: true } : {}),
+      ...(patch.ignoredProjectScope ? { ignoredProjectScope: true } : {}),
       applied,
     });
 
@@ -519,18 +629,22 @@ export async function processStopJob(
       turnsProcessed: includedCount,
       turnsRemaining: remainingTurns.length,
       applied,
-      shouldCheckDream: true,
+      shouldCheckDream: !userOnly,
     };
   };
-  const locked = await withLock(paths.locksDir, `worker-${project.key}`, runLocked, { waitMs: lockWaitMs });
+  const locked = await withLock(paths.locksDir, `worker-${scopeKey}`, runLocked, { waitMs: lockWaitMs });
 
   if (!locked.acquired) {
-    await logger.warn("extract_lock_busy", { projectKey: project.key, conversationId });
+    await logger.warn("extract_lock_busy", {
+      projectKey: projectKeyForLog,
+      ...(userOnly ? { scope: "user" } : {}),
+      conversationId,
+    });
     return { status: "lock_busy" };
   }
 
   // Chain into Auto Dream check outside the extract lock (Dream acquires its own worker lock).
-  if (locked.value?.shouldCheckDream && !signal?.aborted) {
+  if (project && locked.value?.shouldCheckDream && !signal?.aborted) {
     await runAutoDreamForProject(project, {
       config,
       paths,
@@ -553,7 +667,7 @@ export async function processStopJob(
 const MAX_PENDING_DRAIN_WAVES = 5;
 
 /**
- * Actively drain queued `.state/pending/<projectKey>/` batches without requiring a Stop turn to pass the
+ * Actively drain queued `.state/pending/<projectKey>/` (or `_user/`) batches without requiring a Stop turn to pass the
  * extraction gate (e.g. triggered on SessionStart or after MCP writes so backlog never stalls Auto Dream).
  * Pending batch files stay on disk until the model call and patch application both succeed.
  */
@@ -569,7 +683,12 @@ export async function processPendingBacklogJob(
   } = {},
 ) {
   const logger = createLogger(paths.logFile, "worker:drain-pending", { debug: config.debug });
-  const project = resolveProject(payload?.cwd, payload?.workspacePaths);
+  const project = payload?.userOnly
+    ? null
+    : resolveProject(payload?.cwd, payload?.workspacePaths, { projectsDir: paths.projectsDir });
+  const userOnly = !project;
+  const scopeKey = project?.key || USER_SCOPE_KEY;
+  const projectKeyForLog = project ? project.key : null;
   if (isExcludedWorkspace(project, config.excludePaths)) {
     return { status: "skipped", reason: "excluded_workspace" };
   }
@@ -586,7 +705,7 @@ export async function processPendingBacklogJob(
         throw err;
       }
 
-      const backlog = selectPendingBatchesForBackground(paths, project.key, config, {
+      const backlog = selectPendingBatchesForBackground(paths, scopeKey, config, {
         maxChars: MAX_TRANSCRIPT_CHARS,
       });
       if (backlog.batchIds.length === 0) break;
@@ -621,7 +740,8 @@ export async function processPendingBacklogJob(
         if (isAbortError(err, signal)) throw err;
         const errMessage = err?.message || String(err);
         await logger.error("pending_drain_runner_failed", err, {
-          projectKey: project.key,
+          projectKey: projectKeyForLog,
+          ...(userOnly ? { scope: "user" } : {}),
           batchIds: backlog.batchIds,
         });
         return {
@@ -636,12 +756,13 @@ export async function processPendingBacklogJob(
 
       let patch;
       try {
-        patch = parseJsonResponse(result.output, { additiveOnly: true });
+        patch = parseJsonResponse(result.output, { additiveOnly: true, userOnly });
       } catch (err) {
         const errMessage = err?.message || String(err);
         await recordRunnerOutcome(paths, result.backend, { ok: false, error: `parse failed: ${errMessage}` });
         await logger.error("pending_drain_parse_failed", err, {
-          projectKey: project.key,
+          projectKey: projectKeyForLog,
+          ...(userOnly ? { scope: "user" } : {}),
           batchIds: backlog.batchIds,
         });
         return { status: "parse_failed", error: errMessage, batchesDrained, turnsProcessed };
@@ -654,7 +775,8 @@ export async function processPendingBacklogJob(
         applied = await applyMemoryPatch(paths, project, patch, { expectedMtimes: snapshot.fileMtimes });
         if (applied.conflicts.length > 0) {
           await logger.warn("pending_drain_conflict_retry_later", {
-            projectKey: project.key,
+            projectKey: projectKeyForLog,
+            ...(userOnly ? { scope: "user" } : {}),
             batchIds: backlog.batchIds,
             conflicts: applied.conflicts,
           });
@@ -668,7 +790,7 @@ export async function processPendingBacklogJob(
         }
       }
 
-      const consumed = await consumePendingTurns(paths, project.key, backlog.batches, includedCount);
+      const consumed = await consumePendingTurns(paths, scopeKey, backlog.batches, includedCount);
       const convIds =
         consumed.conversationIds.length > 0
           ? consumed.conversationIds
@@ -691,9 +813,10 @@ export async function processPendingBacklogJob(
       return { status: "skipped", reason: "no_pending_batches" };
     }
 
-    const remainingBatches = listPendingBatchesSync(paths, project.key).length;
+    const remainingBatches = listPendingBatchesSync(paths, scopeKey).length;
     await logger.info("pending_drain_completed", {
-      projectKey: project.key,
+      projectKey: projectKeyForLog,
+      ...(userOnly ? { scope: "user" } : {}),
       backend: lastBackend,
       batchesDrained,
       turnsProcessed,
@@ -705,17 +828,20 @@ export async function processPendingBacklogJob(
       batchesDrained,
       turnsProcessed,
       remainingBatches,
-      shouldCheckDream: remainingBatches === 0,
+      shouldCheckDream: !userOnly && remainingBatches === 0,
     };
   };
 
-  const locked = await withLock(paths.locksDir, `worker-${project.key}`, runLocked, { waitMs: lockWaitMs });
+  const locked = await withLock(paths.locksDir, `worker-${scopeKey}`, runLocked, { waitMs: lockWaitMs });
   if (!locked.acquired) {
-    await logger.warn("pending_drain_lock_busy", { projectKey: project.key });
+    await logger.warn("pending_drain_lock_busy", {
+      projectKey: projectKeyForLog,
+      ...(userOnly ? { scope: "user" } : {}),
+    });
     return { status: "lock_busy" };
   }
 
-  if (locked.value?.shouldCheckDream && !signal?.aborted) {
+  if (project && locked.value?.shouldCheckDream && !signal?.aborted) {
     await runAutoDreamForProject(project, {
       config,
       paths,
@@ -741,7 +867,9 @@ export async function processWorkerPayload(
 ) {
   const effectiveForce = Boolean(force || payload?.force);
   if (payload?.mode === "dream") {
-    const project = resolveProject(payload.cwd, payload.workspacePaths);
+    const project = payload?.userOnly
+      ? null
+      : resolveProject(payload?.cwd, payload?.workspacePaths, { projectsDir: paths.projectsDir });
     return runAutoDreamForProject(project, {
       config,
       paths,

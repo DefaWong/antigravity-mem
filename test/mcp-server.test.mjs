@@ -329,7 +329,7 @@ test("MCP memory_write avoids cross-conversation attribution, separates lastMcpW
     // Without an active Sidecar heartbeat, default config reports extractionMode "pending-queue"
     // and warns immediately when any pending batch is waiting (so CLI/IDE users never lose backlog silently).
     const pendingStatus = await callTool("memory_status", { cwd: repoDir });
-    assert.equal(pendingStatus.version, "0.5.0");
+    assert.equal(pendingStatus.version, "0.5.1");
     assert.equal(pendingStatus.extractionMode, "pending-queue");
     assert.equal(pendingStatus.sidecar.alive, false);
     assert.equal(pendingStatus.settings.notifyBackgroundSaves, false);

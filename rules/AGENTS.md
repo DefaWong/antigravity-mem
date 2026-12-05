@@ -4,6 +4,7 @@ Cross-session local Markdown memory lives under `~/.antigravity-mem/` and is man
 - `scope="user"` (`USER.md`): cross-project personal preferences, environment habits, and standing feedback.
 - `scope="topic"` (`projects/<project-key>/topics/<slug>.md`): the default home for project knowledge. One focused subject per file (e.g. `staging-ssh-access.md`, `pnpm-version-mismatch.md`, `deploy-workflow.md`), each with a one-line `description`; relevant sections are auto-recalled per request and the rest load on demand.
 - `scope="project"` (`projects/<project-key>/MEMORY.md`): short always-relevant project facts (kept <= 180 lines) plus an auto-generated `## Topic Index`, injected at session start inside `<antigravity-mem>`.
+- **Projectless sessions** (no active workspace): only global `USER.md` (`scope="user"`) applies — omit `cwd` for `scope="user"` (or `memory_search(includeAllProjects=true)`) and never guess a directory or write `scope="project"`/`scope="topic"`.
 
 ## When to Recall
 - Check the injected `<antigravity-mem>` blocks first; do not call `memory_read` or `memory_search` speculatively if they already cover the task.

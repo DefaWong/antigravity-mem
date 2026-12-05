@@ -1,5 +1,5 @@
 import { createHash } from "node:crypto";
-import { existsSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import { normalizePathCase } from "./runtime.mjs";
@@ -104,22 +104,83 @@ function findGitInfo(startDir) {
   return null;
 }
 
+export const USER_SCOPE_KEY = "_user";
+
+function findExistingProjectKeyByRoot(projectsDir, project) {
+  if (!projectsDir || !project || !existsSync(projectsDir)) return "";
+  const targetRoots = new Set(
+    [project.sharedRoot, project.repoRoot].filter(Boolean).map(normalizeForPrefix),
+  );
+  if (targetRoots.size === 0) return "";
+
+  let entries = [];
+  try {
+    entries = readdirSync(projectsDir).sort();
+  } catch {
+    return "";
+  }
+
+  let bestKey = "";
+  let bestTs = -1;
+  for (const entry of entries) {
+    if (!entry || entry.startsWith(".")) continue;
+    const entryDir = join(projectsDir, entry);
+    try {
+      const dirStat = lstatSync(entryDir);
+      if (dirStat.isSymbolicLink() || !dirStat.isDirectory()) continue;
+      const metaFile = join(entryDir, ".project.json");
+      if (!existsSync(metaFile) || lstatSync(metaFile).isSymbolicLink()) continue;
+      const meta = JSON.parse(readFileSync(metaFile, "utf8"));
+      if (!meta || typeof meta !== "object") continue;
+
+      const metaRoots = [meta.sharedRoot, meta.repoRoot].filter(Boolean).map(normalizeForPrefix);
+      if (!metaRoots.some((r) => targetRoots.has(r))) continue;
+
+      const ts = Math.max(
+        Date.parse(meta.updatedAt || "") || 0,
+        Number(meta.lastExtractAt || 0),
+        Number(meta.lastMcpWriteAt || 0),
+        Number(meta.lastDreamAt || 0),
+      );
+      if (!bestKey || ts > bestTs) {
+        bestKey = entry;
+        bestTs = ts;
+      }
+    } catch {
+      // Ignore unreadable or malformed metadata entries.
+    }
+  }
+  return bestKey;
+}
+
 /**
  * Resolve a stable project identifier so subdirectories and Git worktrees of the same
  * repository share the exact same project memory folder.
+ *
+ * Returns `null` when neither `cwd` nor `workspacePaths` supplies a workspace path
+ * (projectless session), never silently falling back to `process.cwd()` (which for
+ * hooks, MCP servers, and sidecars is the plugin's own directory).
+ *
+ * When `projectsDir` is provided and the computed key directory does not exist yet,
+ * falls back to reusing an existing project directory whose `.project.json` matches
+ * the same `sharedRoot` or `repoRoot` (preserving continuity across `git remote add`,
+ * remote renames, or SSH host-alias changes without moving files).
  */
-export function resolveProject(cwd, workspacePaths = []) {
-  const candidate =
-    (typeof cwd === "string" && cwd.trim()) ||
-    (Array.isArray(workspacePaths) && workspacePaths.find((p) => typeof p === "string" && p.trim())) ||
-    process.cwd();
+export function resolveProject(cwd, workspacePaths = [], { projectsDir = "" } = {}) {
+  const fromCwd = typeof cwd === "string" ? cwd.trim() : "";
+  const fromWorkspaces = Array.isArray(workspacePaths)
+    ? workspacePaths.find((p) => typeof p === "string" && p.trim())?.trim() || ""
+    : "";
+  const candidate = fromCwd || fromWorkspaces;
+  if (!candidate) return null;
 
   const absDir = safeRealpath(candidate);
   const git = findGitInfo(absDir);
+  let project;
   if (git) {
     const sharedName = (git.origin && repoNameFromOrigin(git.origin)) || basename(git.sharedRoot) || "repo";
     const identity = git.origin ? `git:${git.origin}` : `dir:${git.sharedRoot}`;
-    return {
+    project = {
       key: `${slugify(sharedName)}-${shortHash(identity)}`,
       name: sharedName,
       repoRoot: git.repoRoot,
@@ -127,17 +188,26 @@ export function resolveProject(cwd, workspacePaths = []) {
       gitOrigin: git.origin || "",
       cwd: absDir,
     };
+  } else {
+    const displayName = basename(absDir) || "root";
+    project = {
+      key: `${slugify(displayName)}-${shortHash(`dir:${absDir}`)}`,
+      name: displayName,
+      repoRoot: absDir,
+      sharedRoot: absDir,
+      gitOrigin: "",
+      cwd: absDir,
+    };
   }
 
-  const displayName = basename(absDir) || "root";
-  return {
-    key: `${slugify(displayName)}-${shortHash(`dir:${absDir}`)}`,
-    name: displayName,
-    repoRoot: absDir,
-    sharedRoot: absDir,
-    gitOrigin: "",
-    cwd: absDir,
-  };
+  if (projectsDir && !existsSync(join(projectsDir, project.key))) {
+    const reusedKey = findExistingProjectKeyByRoot(projectsDir, project);
+    if (reusedKey) {
+      return { ...project, key: reusedKey };
+    }
+  }
+
+  return project;
 }
 
 function normalizeForPrefix(p) {
@@ -148,7 +218,7 @@ function normalizeForPrefix(p) {
  * Check whether a project falls under any configured `excludePaths` prefix.
  */
 export function isExcludedWorkspace(project, excludePaths = []) {
-  if (!Array.isArray(excludePaths) || excludePaths.length === 0) return false;
+  if (!project || !Array.isArray(excludePaths) || excludePaths.length === 0) return false;
   const targets = [project?.cwd, project?.repoRoot, project?.sharedRoot].filter(Boolean).map(normalizeForPrefix);
   return excludePaths.some((prefix) => {
     const raw = String(prefix || "").trim();

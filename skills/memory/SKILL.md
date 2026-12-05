@@ -14,7 +14,7 @@ Dedicated slash commands are also available for operational workflows:
 
 ## MCP Tools (ALWAYS use these — do NOT run `cli.mjs` or inspect plugin source files)
 
-Always pass the active workspace path as `cwd`:
+Always pass the active workspace path as `cwd` (in projectless sessions with no active workspace, omit `cwd` and use `scope="user"` or `memory_search(includeAllProjects=true)`):
 - `memory_status(cwd)` — complete one-call status & diagnostics (health, settings, file paths, line counts, topics, pending turns, Auto Dream readiness, and recent hook/MCP logs).
 - `memory_read(scope="user" | "project" | "topic" | "pending", topic?, batchId?, cwd)` — read stored Markdown or queued pending turns.
 - `memory_search(query, cwd, includeAllProjects?, limit?)` — fast local keyword search across memories.

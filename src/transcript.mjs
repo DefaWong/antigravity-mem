@@ -321,6 +321,48 @@ export function extractIncrementalTurns(
   return { turns, lastStep, matchedPriorBgTask, matchedPriorBgUser };
 }
 
+/**
+ * Read the single most recent explicit user turn (plus its final assistant reply, if any)
+ * at or before `beforeStep`, used when a projectless back-referencing remember request
+ * ("Remember that for next time." / "记一下刚才说的") needs the immediately preceding turn as context.
+ */
+export function extractPrecedingUserExchange(jsonl, beforeStep = -1) {
+  if (!Number.isInteger(beforeStep) || beforeStep < 0) return [];
+  const steps = parseJsonlSteps(jsonl);
+  let lastUserIdx = -1;
+  let lastUserTurn = null;
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
+    const index = Number(step.step_index);
+    if (!Number.isInteger(index) || index > beforeStep) continue;
+    if (step.status && step.status !== "DONE") continue;
+    if (step.type === "USER_INPUT" && step.source === "USER_EXPLICIT") {
+      const content = extractUserTurnText(step.content);
+      if (content) {
+        lastUserIdx = i;
+        lastUserTurn = { stepIndex: index, role: "user", content };
+      }
+    }
+  }
+  if (!lastUserTurn) return [];
+
+  const exchange = [lastUserTurn];
+  let lastAssistantTurn = null;
+  for (let i = lastUserIdx + 1; i < steps.length; i += 1) {
+    const step = steps[i];
+    const index = Number(step.step_index);
+    if (!Number.isInteger(index) || index > beforeStep) continue;
+    if (step.type === "USER_INPUT" && step.source === "USER_EXPLICIT") break;
+    if (step.status && step.status !== "DONE") continue;
+    if (step.type === "PLANNER_RESPONSE") {
+      const content = stripInjectedMemory(step.content);
+      if (content) lastAssistantTurn = { stepIndex: index, role: "assistant", content };
+    }
+  }
+  if (lastAssistantTurn) exchange.push(lastAssistantTurn);
+  return exchange;
+}
+
 function parseJsonObjectLoose(raw) {
   if (raw && typeof raw === "object") return raw;
   if (typeof raw !== "string") return {};
@@ -369,6 +411,7 @@ export function analyzeMemoryWritesSince(jsonl, afterStep = -1) {
   let lastProjectWriteStep = -1;
   let lastDirectWriteStep = -1;
   let lastDirectProjectWriteStep = -1;
+  let lastDirectUserWriteStep = -1;
 
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i];
@@ -419,6 +462,8 @@ export function analyzeMemoryWritesSince(jsonl, afterStep = -1) {
         lastDirectWriteStep = Math.max(lastDirectWriteStep, writeStep);
         if (resolvedScope === "project" || resolvedScope === "topic") {
           lastDirectProjectWriteStep = Math.max(lastDirectProjectWriteStep, writeStep);
+        } else if (resolvedScope === "user") {
+          lastDirectUserWriteStep = Math.max(lastDirectUserWriteStep, writeStep);
         }
       }
     }
@@ -430,6 +475,7 @@ export function analyzeMemoryWritesSince(jsonl, afterStep = -1) {
   const wroteUserOnly = wroteAny && !wroteProjectOrTopic;
   const wroteDirectAny = directScopes.size > 0;
   const wroteDirectProjectOrTopic = directScopes.has("project") || directScopes.has("topic");
+  const wroteDirectUser = directScopes.has("user");
   const wroteDirectUserOnly = wroteDirectAny && !wroteDirectProjectOrTopic;
   return {
     wroteAny,
@@ -437,12 +483,14 @@ export function analyzeMemoryWritesSince(jsonl, afterStep = -1) {
     wroteUserOnly,
     wroteDirectAny,
     wroteDirectProjectOrTopic,
+    wroteDirectUser,
     wroteDirectUserOnly,
     scopes: scopeList,
     lastWriteStep,
     lastProjectWriteStep,
     lastDirectWriteStep,
     lastDirectProjectWriteStep,
+    lastDirectUserWriteStep,
   };
 }
 

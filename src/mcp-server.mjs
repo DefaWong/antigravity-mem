@@ -13,7 +13,7 @@ import { createInterface } from "node:readline";
 import { loadConfig } from "./config.mjs";
 import { withLock } from "./lock.mjs";
 import { createLogger } from "./logger.mjs";
-import { isExcludedWorkspace, resolveProject } from "./project.mjs";
+import { USER_SCOPE_KEY, isExcludedWorkspace, resolveProject } from "./project.mjs";
 import { redactSecrets } from "./redact.mjs";
 import { resolveExtractionDiagnostics } from "./runner/index.mjs";
 import { isEntrypoint } from "./runtime.mjs";
@@ -39,7 +39,7 @@ import {
   searchMemories,
 } from "./store.mjs";
 
-const SERVER_INFO = { name: "antigravity-mem", version: "0.5.0" };
+const SERVER_INFO = { name: "antigravity-mem", version: "0.5.1" };
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 
 export const TOOL_DEFINITIONS = [
@@ -52,7 +52,8 @@ export const TOOL_DEFINITIONS = [
       properties: {
         cwd: {
           type: "string",
-          description: "Workspace directory path of the current project (defaults to server cwd).",
+          description:
+            "Workspace directory path of the current project (omit in projectless sessions to inspect global user memory and plugin health).",
         },
         includeRecentLogs: {
           type: "boolean",
@@ -83,7 +84,8 @@ export const TOOL_DEFINITIONS = [
         },
         cwd: {
           type: "string",
-          description: "Workspace directory path of the current project.",
+          description:
+            "Workspace directory path of the current project (required for scope='project'|'topic'; omit in projectless sessions for scope='user'|'pending').",
         },
       },
       required: ["scope"],
@@ -102,7 +104,8 @@ export const TOOL_DEFINITIONS = [
         },
         cwd: {
           type: "string",
-          description: "Workspace directory path of the current project.",
+          description:
+            "Workspace directory path of the current project (omit in projectless sessions to search USER.md, or set includeAllProjects=true).",
         },
         includeAllProjects: {
           type: "boolean",
@@ -147,7 +150,8 @@ export const TOOL_DEFINITIONS = [
         },
         cwd: {
           type: "string",
-          description: "Workspace directory path of the current project.",
+          description:
+            "Workspace directory path of the current project (required for scope='project'|'topic'; omit in projectless sessions for scope='user').",
         },
         clearPending: {
           type: "boolean",
@@ -208,7 +212,8 @@ export const TOOL_DEFINITIONS = [
         },
         cwd: {
           type: "string",
-          description: "Workspace directory path of the current project.",
+          description:
+            "Workspace directory path of the current project (required for scope='project'|'topic'; omit in projectless sessions for scope='user'|'pending').",
         },
       },
       required: ["scope"],
@@ -223,7 +228,7 @@ export const TOOL_DEFINITIONS = [
       properties: {
         cwd: {
           type: "string",
-          description: "Workspace directory path of the current project.",
+          description: "Workspace directory path of the current project (required).",
         },
         complete: {
           type: "boolean",
@@ -234,18 +239,27 @@ export const TOOL_DEFINITIONS = [
   },
 ];
 
+function requireProject(project, actionLabel) {
+  if (project) return project;
+  throw new Error(
+    `${actionLabel} requires a workspace \`cwd\` (no active project workspace; omit \`cwd\` only for global \`scope="user"\` operations).`,
+  );
+}
+
 export async function executeTool(name, args = {}, { env = process.env } = {}) {
   const { config, paths } = loadConfig(env);
   const logger = createLogger(paths.logFile, "mcp", { debug: config.debug });
-  const project = resolveProject(args?.cwd || process.cwd());
-  const proj = getProjectPaths(paths, project.key);
-  const excluded = isExcludedWorkspace(project, config.excludePaths);
+  const project = resolveProject(args?.cwd, [], { projectsDir: paths.projectsDir });
+  const proj = project ? getProjectPaths(paths, project.key) : null;
+  const scopeKey = project?.key || USER_SCOPE_KEY;
+  const projectKeyForLog = project ? project.key : null;
+  const excluded = project ? isExcludedWorkspace(project, config.excludePaths) : false;
 
   if (name === "memory_status") {
     const snapshot = await readMemorySnapshot(paths, project);
-    const batches = listPendingBatchesSync(paths, project.key);
+    const batches = listPendingBatchesSync(paths, scopeKey);
     const pendingTurnsCount = batches.reduce((sum, b) => sum + (Array.isArray(b.turns) ? b.turns.length : 0), 0);
-    const dreamDue = isDreamDueSync(paths, project, config);
+    const dreamDue = project ? isDreamDueSync(paths, project, config) : false;
     const includeRecentLogs = args?.includeRecentLogs !== false;
     let recentEvents = [];
     if (includeRecentLogs && existsSync(paths.logFile)) {
@@ -323,22 +337,25 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       },
       userFile: resolveUserFileForReadSync(paths) || paths.userFile,
       userLines: snapshot.userMd ? snapshot.userMd.split("\n").length : 0,
-      project: {
-        key: project.key,
-        name: project.name,
-        repoRoot: project.repoRoot,
-        excluded,
-        memoryFile: proj.memoryFile,
-        memoryLines: snapshot.memoryMd ? snapshot.memoryMd.split("\n").length : 0,
-        topics: Object.keys(snapshot.topics),
-        sessionsSinceDream: snapshot.meta.sessionsSinceDream || 0,
-        dreamDue,
-        pendingBatchesCount: batches.length,
-        pendingTurnsCount,
-        lastExtractAt: snapshot.meta.lastExtractAt ? new Date(snapshot.meta.lastExtractAt).toISOString() : null,
-        lastMcpWriteAt: snapshot.meta.lastMcpWriteAt ? new Date(snapshot.meta.lastMcpWriteAt).toISOString() : null,
-        lastDreamAt: snapshot.meta.lastDreamAt ? new Date(snapshot.meta.lastDreamAt).toISOString() : null,
-      },
+      ...(project ? {} : { userPendingBatchesCount: batches.length, userPendingTurnsCount: pendingTurnsCount }),
+      project: project
+        ? {
+            key: project.key,
+            name: project.name,
+            repoRoot: project.repoRoot,
+            excluded,
+            memoryFile: proj.memoryFile,
+            memoryLines: snapshot.memoryMd ? snapshot.memoryMd.split("\n").length : 0,
+            topics: Object.keys(snapshot.topics),
+            sessionsSinceDream: snapshot.meta.sessionsSinceDream || 0,
+            dreamDue,
+            pendingBatchesCount: batches.length,
+            pendingTurnsCount,
+            lastExtractAt: snapshot.meta.lastExtractAt ? new Date(snapshot.meta.lastExtractAt).toISOString() : null,
+            lastMcpWriteAt: snapshot.meta.lastMcpWriteAt ? new Date(snapshot.meta.lastMcpWriteAt).toISOString() : null,
+            lastDreamAt: snapshot.meta.lastDreamAt ? new Date(snapshot.meta.lastDreamAt).toISOString() : null,
+          }
+        : null,
       ...(includeRecentLogs ? { recentEvents } : {}),
     };
   }
@@ -352,6 +369,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       return { scope, path: safeUser, content: content || "(empty)" };
     }
     if (scope === "project") {
+      requireProject(project, 'memory_read(scope="project")');
       const snapshot = await readMemorySnapshot(paths, project);
       return {
         scope,
@@ -362,6 +380,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       };
     }
     if (scope === "topic") {
+      requireProject(project, 'memory_read(scope="topic")');
       const safeFile = sanitizeTopicFilename(args?.topic);
       if (!safeFile) throw new Error(`Invalid topic filename: ${args?.topic}`);
       const target = assertWithinDataDir(paths.dataDir, join(proj.topicsDir, safeFile));
@@ -373,11 +392,12 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
     }
     if (scope === "pending") {
       const requestedBatchId = String(args?.batchId || "").trim();
-      const batches = listPendingBatchesSync(paths, project.key);
-      const pending = readPendingExtractSync(paths, project.key, requestedBatchId);
+      const batches = listPendingBatchesSync(paths, scopeKey);
+      const pending = readPendingExtractSync(paths, scopeKey, requestedBatchId);
       return {
         scope,
-        projectKey: project.key,
+        projectKey: projectKeyForLog,
+        ...(project ? {} : { userOnly: true }),
         hasPending: Boolean(pending && Array.isArray(pending.turns) && pending.turns.length > 0),
         batchCount: batches.length,
         batchIds: batches.map((b) => b.batchId),
@@ -394,7 +414,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       includeAllProjects: Boolean(args?.includeAllProjects),
       limit: Number(args?.limit || 15),
     });
-    return { projectKey: project.key, query, count: hits.length, hits };
+    return { projectKey: projectKeyForLog, query, count: hits.length, hits };
   }
 
   if (name === "memory_write") {
@@ -402,6 +422,9 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
       throw new Error(`Workspace is excluded from memory writes via excludePaths: ${project.cwd}`);
     }
     const scope = String(args?.scope || "");
+    if (scope === "project" || scope === "topic") {
+      requireProject(project, `memory_write(scope="${scope}")`);
+    }
     let mode = "write";
     if (args?.mode !== undefined && args?.mode !== null && args?.mode !== "") {
       if (args.mode !== "write" && args.mode !== "append") {
@@ -526,7 +549,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
     // so multi-batch `batchIds` drains still count all contributing sessions toward Auto Dream.
     const pendingConversationIds = [];
     for (const id of batchIdList) {
-      const batch = readPendingExtractSync(paths, project.key, id);
+      const batch = readPendingExtractSync(paths, scopeKey, id);
       const cid = String(batch?.conversationId || "").trim();
       if (cid && !pendingConversationIds.includes(cid)) pendingConversationIds.push(cid);
     }
@@ -549,7 +572,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
     await logger.info("mcp_memory_write", {
       scope,
       mode,
-      projectKey: project.key,
+      projectKey: projectKeyForLog,
       topic: scope === "topic" ? sanitizeTopicFilename(args?.topic) : undefined,
       clearPending: Boolean(args?.clearPending),
       ...(batchId ? { batchId } : {}),
@@ -577,9 +600,9 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
     if (scope === "pending") {
       const clearTarget = resolvePendingClearArg(args?.batchId, args?.batchIds);
       const batchId = typeof clearTarget === "string" ? clearTarget : "";
-      const cleared = await clearPendingForAgent(paths, project.key, clearTarget, { all: args?.all === true });
+      const cleared = await clearPendingForAgent(paths, scopeKey, clearTarget, { all: args?.all === true });
       await logger.info("mcp_pending_cleared", {
-        projectKey: project.key,
+        projectKey: projectKeyForLog,
         clearScope: cleared.scope,
         cleared: cleared.clearedBatchIds.length,
         ...(batchId ? { batchId } : {}),
@@ -600,6 +623,10 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
             }
           : {}),
       };
+    }
+
+    if (scope === "project" || scope === "topic") {
+      requireProject(project, `memory_delete(scope="${scope}")`);
     }
 
     let rawTarget = "";
@@ -658,7 +685,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
           // Forgetting text must not leave the generated Topic Index missing entries for topics that still exist.
           if (scope === "project") await rebuildTopicIndex(paths, project, { previousMemoryMd: prev });
         }
-        await logger.info("mcp_lines_deleted", { scope, projectKey: project.key, removed });
+        await logger.info("mcp_lines_deleted", { scope, projectKey: projectKeyForLog, removed });
         return { ok: true, scope, path: target, removed };
       },
       { waitMs: 5000 },
@@ -671,6 +698,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
   }
 
   if (name === "memory_dream_snapshot") {
+    requireProject(project, "memory_dream_snapshot");
     if (excluded) {
       throw new Error(`Workspace is excluded from Auto Dream via excludePaths: ${project.cwd}`);
     }

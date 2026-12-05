@@ -7,6 +7,7 @@ import test from "node:test";
 import { getPaths } from "../src/config.mjs";
 import { handleHookEvent } from "../src/hook.mjs";
 import { INTERNAL_SENTINEL, registerInternalSession } from "../src/internal-guard.mjs";
+import { handleRpcMessage } from "../src/mcp-server.mjs";
 import { resolveProject } from "../src/project.mjs";
 import {
   applyMemoryPatch,
@@ -18,6 +19,7 @@ import {
   recordMcpWriteActivity,
   sanitizeTopicFilename,
   savePendingExtract,
+  saveProjectMeta,
 } from "../src/store.mjs";
 import { cursorPathFor, processStopJob } from "../src/worker.mjs";
 
@@ -64,6 +66,84 @@ test("resolveProject shares key across subdirectories and git worktrees (with or
     assert.equal(resolveProject(localRepo).key, resolveProject(localWt).key);
   } finally {
     rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("resolveProject reuses existing project directory by sharedRoot/repoRoot across git origin additions, SSH alias changes, and remote renames", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agy-auto-mem-reuse-"));
+  try {
+    const dataDir = join(root, "data");
+    const repoDir = join(root, "demo-service");
+    const wtDir = join(root, "demo-service-wt");
+    const env = { ANTIGRAVITY_MEM_DATA_DIR: dataDir };
+    const paths = getPaths(dataDir);
+    mkdirSync(repoDir, { recursive: true });
+
+    // 1. Start as a plain local directory (no .git / no origin) and persist memory + .project.json via MCP.
+    const initialProj = resolveProject(repoDir, [], { projectsDir: paths.projectsDir });
+    const writeRes = await handleRpcMessage(
+      {
+        jsonrpc: "2.0",
+        id: 1,
+        method: "tools/call",
+        params: {
+          name: "memory_write",
+          arguments: { scope: "project", content: "# Demo Service\n- Keep original memory intact.", cwd: repoDir },
+        },
+      },
+      { env },
+    );
+    assert.ok(!writeRes.result.isError);
+    assert.equal(readdirSync(paths.projectsDir).length, 1);
+
+    // 2. Later run `git init` + `git remote add origin` -> raw key changes, but fallback reuses original folder!
+    mkdirSync(join(repoDir, ".git"), { recursive: true });
+    writeFileSync(join(repoDir, ".git", "config"), '[remote "origin"]\n\turl = git@github.com:acme/demo-service.git\n');
+    const rawAfterOrigin = resolveProject(repoDir);
+    assert.notEqual(rawAfterOrigin.key, initialProj.key);
+
+    const reusedAfterOrigin = resolveProject(repoDir, [], { projectsDir: paths.projectsDir });
+    assert.equal(reusedAfterOrigin.key, initialProj.key);
+    assert.equal(reusedAfterOrigin.gitOrigin, "github.com/acme/demo-service");
+
+    // SessionStart and MCP memory_read both hit the reused directory transparently.
+    const startOut = await handleHookEvent("session-start", { conversationId: "c-reuse", cwd: repoDir }, { env });
+    assert.match(startOut.injectSteps?.[0]?.systemMessage?.systemMessage || "", /Keep original memory intact/);
+
+    const readRes = await handleRpcMessage(
+      { jsonrpc: "2.0", id: 2, method: "tools/call", params: { name: "memory_read", arguments: { scope: "project", cwd: repoDir } } },
+      { env },
+    );
+    assert.equal(JSON.parse(readRes.result.content[0].text).projectKey, initialProj.key);
+
+    // 3. Switch origin to a custom SSH alias AND rename the remote repo -> still reuses the same directory,
+    //    and a linked git worktree resolves to the exact same reused key via sharedRoot!
+    writeFileSync(join(repoDir, ".git", "config"), '[remote "origin"]\n\turl = git@acme-alias:acme/demo-service-v2.git\n');
+    const wtGitDir = join(repoDir, ".git", "worktrees", "demo-service-wt");
+    mkdirSync(wtGitDir, { recursive: true });
+    mkdirSync(wtDir, { recursive: true });
+    writeFileSync(join(wtDir, ".git"), `gitdir: ${wtGitDir}\n`);
+    writeFileSync(join(wtGitDir, "commondir"), "../..\n");
+
+    const reusedAfterAlias = resolveProject(repoDir, [], { projectsDir: paths.projectsDir });
+    const reusedFromWt = resolveProject(wtDir, [], { projectsDir: paths.projectsDir });
+    assert.equal(reusedAfterAlias.key, initialProj.key);
+    assert.equal(reusedFromWt.key, initialProj.key);
+    assert.equal(reusedAfterAlias.name, "demo-service-v2");
+
+    // Writing updates .project.json in place without creating a second project folder.
+    await saveProjectMeta(paths, reusedAfterAlias, { sessionsSinceDream: 1, countedSessions: ["c-reuse"] });
+    assert.equal(readdirSync(paths.projectsDir).length, 1);
+    const updatedMeta = readJsonSync(getProjectPaths(paths, initialProj.key).metaFile);
+    assert.equal(updatedMeta.gitOrigin, "acme-alias/acme/demo-service-v2");
+    assert.equal(updatedMeta.sharedRoot, reusedAfterAlias.sharedRoot);
+
+    // 4. Fast path: if a directory for the computed new key already exists, prefer it instead of overriding.
+    const rawV2Key = resolveProject(repoDir).key;
+    mkdirSync(join(paths.projectsDir, rawV2Key), { recursive: true });
+    assert.equal(resolveProject(repoDir, [], { projectsDir: paths.projectsDir }).key, rawV2Key);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
   }
 });
 

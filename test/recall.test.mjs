@@ -184,6 +184,61 @@ test("4+ char CJK compound phrases and bilingual topic descriptions recall relia
   }
 });
 
+test("recall suppresses particle junk bigrams, duplicate-term concept inflation, and generic English words", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agm-recall-precision-"));
+  try {
+    writeFileSync(
+      join(dir, "ime-debugging.md"),
+      [
+        "---",
+        "description: macOS 输入法 Bundle ID 迁移与启动焦点调试踩坑",
+        "---",
+        "",
+        "## 已安装输入法修改 CFBundleIdentifier 踩坑",
+        "- Apple 官方 InputMethodKit 要求更新 Bundle ID 后清理缓存；如果存在旧进程会导致启动的焦点异常。",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "release-notes.md"),
+      [
+        "---",
+        "description: 发版打包、签名与发布前必检清单",
+        "---",
+        "",
+        "## 发版前必检",
+        "- 确认本机签名证书 Installer 存在且未过期，检查是否存在未修复问题，旧版本需先清理。",
+      ].join("\n"),
+    );
+
+    // Particles ("的", "了") split CJK runs so cross-word junk bigrams are never emitted.
+    const toks = tokenize("启动的输入法发生了什么问题");
+    assert.ok(!toks.includes("动的"));
+    assert.ok(!toks.includes("的输"));
+    assert.ok(!toks.includes("问题"));
+    // Non-particle characters that form technical words must stay intact.
+    const compound = tokenize("证书过期与日志过滤过程");
+    for (const w of ["过期", "过滤", "过程"]) assert.ok(compound.includes(w), w);
+
+    const candidates = loadRecallCandidates(dir);
+    // Generic single-word / repeated-term queries must not trigger noise recall.
+    assert.deepEqual(selectRelevantSections("我有中国大陆和美国两个 Apple ID 用哪个申请比较好？", candidates).selected, []);
+    assert.deepEqual(selectRelevantSections("这个 installer 下载链接有效吗", candidates).selected, []);
+    assert.deepEqual(selectRelevantSections("老版本和新版本和最初的版本有什么区别", candidates).selected, []);
+    assert.deepEqual(selectRelevantSections("看看问题是否真实存在，存在就修复一下", candidates).selected, []);
+    // Genuine domain queries still recall the right section.
+    assert.deepEqual(
+      selectRelevantSections("修改输入法 CFBundleIdentifier 后缓存异常", candidates).selected.map((c) => c.file),
+      ["ime-debugging.md"],
+    );
+    assert.deepEqual(
+      selectRelevantSections("整理一下打包签名并发布", candidates).selected.map((c) => c.file),
+      ["release-notes.md"],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 test("recall matches on a topic's frontmatter description and keeps frontmatter out of the recalled body", () => {
   const dir = mkdtempSync(join(tmpdir(), "agm-recall-desc-"));
   try {

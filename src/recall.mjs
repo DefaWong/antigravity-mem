@@ -22,11 +22,11 @@ export const DEFAULT_RECALL_CONFIG = {
   maxItemChars: 1500,
   maxTotalChars: 4500,
   // Absolute relevance floor on the normalized score (see scoreSections)
-  minScore: 1.0,
+  minScore: 1.25,
   // Require at least this many distinct matched query terms, unless a single highly specific identifier matched
   minMatchedTerms: 2,
   // Drop candidates scoring below this fraction of the best candidate
-  relativeCutoff: 0.5,
+  relativeCutoff: 0.6,
   // Only this much of the request is scored (head + tail), so a pasted log cannot match everything by chance
   maxQueryChars: 1500,
   // Bytes read from the transcript tail to find the latest user request
@@ -43,7 +43,8 @@ const EN_STOPWORDS = new Set(
     "shall may might must have has had how what why when where which who whom whose me my mine you your yours " +
     "we our ours they them their he she his her us please pls thanks thank just also then than so too very " +
     "all any some each every there here about again more most other such only own same now new get got let " +
-    "make made use used using want need like look see show tell help ok okay hi hello hey"
+    "make made use used using want need like look see show tell help ok okay hi hello hey " +
+    "id app bug fix issue way case part still really actually"
   ).split(/\s+/),
 );
 
@@ -51,34 +52,44 @@ const CJK_STOP_BIGRAMS = new Set(
   (
     "这个 那个 一个 一下 一些 这些 那些 我们 你们 他们 它们 什么 怎么 怎样 怎么样 可以 是否 是不 不是 没有 " +
     "就是 还是 如何 为什么 为何 现在 然后 需要 帮我 看看 看下 一点 如果 因为 所以 但是 而且 或者 进行 已经 " +
-    "之后 之前 时候 的话 一样 这样 那样 这里 那里 哪里 哪个 有没 没有 好的 谢谢 麻烦 请问 继续 开始 下面 上面 " +
-    "我的 你的 他的 的是 是的 了吗 了吧 一起 其他 以及 还有 只是 不要 不能 能否 能不 不会 会不 感觉"
+    "之后 之前 时候 的话 一样 这样 那样 这里 那里 哪里 哪个 有没 好的 谢谢 麻烦 请问 继续 开始 下面 上面 " +
+    "我的 你的 他的 的是 是的 了吗 了吧 一起 其他 以及 还有 只是 不要 不能 能否 能不 不会 会不 感觉 " +
+    "问题 当前 用户 只能 结果 存在 修复 重新 中间 可能 正常 情况 目前 其实 应该 最近 比方 比如 地方 方式 " +
+    "办法 处理 整理 确认 直接 确实 比较 支持 功能 效果 里面 方面 意思 意义 简单 复杂 原因 导致 出现 发现 " +
+    "出来 过去 回去 回来 下来 起来 一直 一般 一定 不同 相同 相关 具体 实际 主要 基本 使用 采用 通过 基于 " +
+    "关于 对于 并且 虽然 不过 另外 同时 首先 最后 以后 以前 刚才 刚刚 昨天 今天 明天 这种 那种 两个 多个 几个"
   ).split(/\s+/),
 );
 
 const CJK_RUN = /[㐀-䶿一-鿿豈-﫿]+/g;
+// Split CJK runs on grammatical particles so cross-word bigrams like "的输"/"动的"/"发的" are never indexed.
+// `过/把/被/给/让` are deliberately excluded: they form common technical words (过期, 过滤, 过程, 被动).
+const CJK_PARTICLE_SPLIT = /[的了着吗么呢吧啊呀哦哇嘛啦诶]/g;
 const LATIN_WORD = /[a-z0-9]+(?:[._\-/][a-z0-9]+)*/g;
 
 function isSpecificToken(token) {
-  // Identifiers like `pnpm`, `box01`, `remote_exec.py`, `192.0.2.10` are strong single-term signals.
+  // Specific identifiers (`box01`, `n200`, `remote_exec.py`, `192.0.2.10`, `cfbundleidentifier`) are strong
+  // single-term signals; ordinary short English words (`window`, `installer`, `version`) are not.
   if (!/^[a-z0-9._\-/]+$/.test(token)) return false;
-  return token.length >= 5 || (/\d/.test(token) && /[a-z]/.test(token));
+  if (/[._\-/]/.test(token)) return token.length >= 4;
+  if (/\d/.test(token) && /[a-z]/.test(token)) return true;
+  return token.length >= 12;
 }
 
 /**
  * Tokenize mixed Chinese/English technical text into `{ term, concept }` entries (with duplicates, for TF).
- * `concept` groups terms that stem from the same source word: a compound identifier and its parts share one,
- * and adjacent CJK bigrams of one run share one when both match (resolved at scoring time via `pos`).
+ * `concept` groups terms that stem from the same source word (by normalized word string so repeated occurrences
+ * of the same word in a prompt still count as one concept), and adjacent CJK bigrams of one run share one
+ * when both match (resolved at scoring time via `pos`).
  */
 export function tokenizeDetailed(text) {
   const lower = String(text || "").toLowerCase();
   const tokens = [];
-  let wordId = 0;
 
   for (const match of lower.matchAll(LATIN_WORD)) {
     const word = match[0];
     const parts = word.split(/[._\-/]+/).filter(Boolean);
-    const concept = `w${wordId++}`;
+    const concept = `w:${word}`;
     if (parts.length > 1 && word.length >= 3) tokens.push({ term: word, concept });
     for (const part of parts) {
       if (part.length < 2) continue;
@@ -90,12 +101,14 @@ export function tokenizeDetailed(text) {
 
   let runId = 0;
   for (const match of lower.matchAll(CJK_RUN)) {
-    const run = match[0];
-    const id = runId++;
-    for (let i = 0; i + 1 < run.length; i += 1) {
-      const bigram = run.slice(i, i + 2);
-      if (CJK_STOP_BIGRAMS.has(bigram)) continue;
-      tokens.push({ term: bigram, run: id, pos: i });
+    for (const seg of match[0].split(CJK_PARTICLE_SPLIT)) {
+      if (seg.length < 2) continue;
+      const id = runId++;
+      for (let i = 0; i + 1 < seg.length; i += 1) {
+        const bigram = seg.slice(i, i + 2);
+        if (CJK_STOP_BIGRAMS.has(bigram)) continue;
+        tokens.push({ term: bigram, run: id, pos: i });
+      }
     }
   }
 
@@ -128,26 +141,32 @@ function analyzeMatchedConcepts(queryTokens, matchedTerms, termWeights) {
   }
   let count = concepts.size;
   let hasSpecificCjkPhrase = false;
+  const seenCjkBigrams = new Set();
   for (const posMap of cjkPositions.values()) {
     const sorted = [...posMap.keys()].sort((a, b) => a - b);
     let chainStart = 0;
     for (let i = 0; i <= sorted.length; i += 1) {
       const isBreak = i === sorted.length || (i > 0 && sorted[i] !== sorted[i - 1] + 1);
       if (isBreak && i > chainStart) {
-        const chainLen = i - chainStart;
-        const uniqueTerms = new Set();
+        const uniqueAll = new Set();
+        const uniqueNew = new Set();
         let wSum = 0;
         for (let k = chainStart; k < i; k += 1) {
           const term = posMap.get(sorted[k]);
-          if (!uniqueTerms.has(term)) {
-            uniqueTerms.add(term);
+          if (!uniqueAll.has(term)) {
+            uniqueAll.add(term);
             wSum += termWeights.get(term) || 0;
           }
+          if (!seenCjkBigrams.has(term)) {
+            uniqueNew.add(term);
+            seenCjkBigrams.add(term);
+          }
         }
-        // Repeated identical bigrams (e.g. "哈哈哈哈" -> only "哈哈") must not inflate concept count.
-        const effectiveLen = Math.min(chainLen, uniqueTerms.size);
-        count += Math.floor((effectiveLen + 1) / 2);
-        if (effectiveLen >= 3 && wSum / uniqueTerms.size >= 0.65) {
+        // Repeated identical bigrams (within one run or echoed across the prompt) must not inflate concept count.
+        if (uniqueNew.size > 0) {
+          count += Math.floor((uniqueNew.size + 1) / 2);
+        }
+        if (uniqueAll.size >= 3 && wSum / uniqueAll.size >= 0.65) {
           hasSpecificCjkPhrase = true;
         }
         chainStart = i;
@@ -255,12 +274,15 @@ export function loadRecallCandidates(topicsDir, { now = Date.now() } = {}) {
       // File stem, the topic's one-line description, and headings are weighted by repetition so title hits
       // outrank incidental body hits.
       const titleText = `${stem.replace(/[-_]/g, " ")} ${description} ${section.heading}`;
-      const terms = [...tokenize(titleText), ...tokenize(titleText), ...tokenize(section.body)];
+      const titleTokens = tokenize(titleText);
+      const titleTerms = new Set(titleTokens);
+      const terms = [...titleTokens, ...titleTokens, ...tokenize(section.body)];
       candidates.push({
         id,
         file,
         heading: section.heading,
         body: section.body,
+        titleTerms,
         terms,
         mtimeMs,
         ageDays: mtimeMs > 0 ? Math.max(0, Math.floor((now - mtimeMs) / 86_400_000)) : 0,
@@ -300,6 +322,7 @@ export function scoreSections(query, candidates) {
     const lenNorm = 1 - B + (B * c.terms.length) / avgLen;
     let score = 0;
     const matched = [];
+    let titleHits = 0;
     for (const t of queryTerms) {
       const f = tf.get(t);
       if (!f) continue;
@@ -307,6 +330,7 @@ export function scoreSections(query, candidates) {
       const sat = f / (f + K1 * lenNorm);
       score += w * (0.5 + sat);
       matched.push({ term: t, weight: w });
+      if (c.titleTerms?.has(t)) titleHits += 1;
     }
     if (matched.length > 0) {
       const termWeights = new Map(matched.map((m) => [m.term, m.weight]));
@@ -315,7 +339,7 @@ export function scoreSections(query, candidates) {
         new Set(matched.map((m) => m.term)),
         termWeights,
       );
-      ranked.push({ ...c, score, matched, concepts, hasSpecificCjkPhrase });
+      ranked.push({ ...c, score, matched, concepts, hasSpecificCjkPhrase, titleHits });
     }
   });
   ranked.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
@@ -332,11 +356,14 @@ function boundQuery(query, maxChars) {
 }
 
 function passesFloor(candidate, cfg) {
-  if (candidate.concepts >= cfg.minMatchedTerms) return candidate.score >= cfg.minScore;
-  if (candidate.hasSpecificCjkPhrase && candidate.score >= cfg.minScore) return true;
+  // Require a slightly higher score when none of the matched terms appear in the topic stem/description/heading.
+  const hasTitleInfo = candidate.titleTerms instanceof Set;
+  const floor = !hasTitleInfo || candidate.titleHits > 0 ? cfg.minScore : cfg.minScore * 1.25;
+  if (candidate.concepts >= cfg.minMatchedTerms) return candidate.score >= floor;
+  if (candidate.hasSpecificCjkPhrase && candidate.score >= floor) return true;
   // A lone matched term must be a specific identifier that is rare in the corpus (e.g. `box01`, `remote_exec.py`).
   const specific = candidate.matched.some((m) => m.weight >= 0.75 && isSpecificToken(m.term));
-  return specific && candidate.score >= cfg.minScore * 0.6;
+  return specific && candidate.score >= cfg.minScore * 0.75;
 }
 
 /**

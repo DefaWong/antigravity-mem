@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { homedir, tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 
 import { getPaths, loadConfig } from "../src/config.mjs";
 import { handleHookEvent } from "../src/hook.mjs";
 import { handleRpcMessage } from "../src/mcp-server.mjs";
-import { USER_SCOPE_KEY, isExcludedWorkspace, resolveProject } from "../src/project.mjs";
+import { USER_SCOPE_KEY, isExcludedWorkspace, isNonProjectDir, resolveProject } from "../src/project.mjs";
 import { parseJsonResponse } from "../src/prompts.mjs";
 import {
   applyMemoryPatch,
@@ -39,6 +39,25 @@ test("resolveProject returns null when cwd and workspacePaths are absent (never 
     const resolved = resolveProject("", ["  ", dir]);
     assert.ok(resolved);
     assert.ok(resolved.key.startsWith("antigravity-mem-ws-"));
+
+    // Home root, system temp root, filesystem root, and Antigravity's own ~/.gemini/antigravity* dirs downgrade to projectless.
+    assert.equal(resolveProject(homedir()), null);
+    assert.equal(resolveProject(tmpdir()), null);
+    if (process.platform !== "win32") {
+      assert.equal(resolveProject("/"), null);
+      assert.equal(resolveProject("/tmp"), null);
+    }
+    assert.equal(resolveProject(join(homedir(), ".gemini", "antigravity")), null);
+    assert.equal(resolveProject(join(homedir(), ".gemini", "antigravity", "scratch")), null);
+    assert.equal(resolveProject(join(homedir(), ".gemini", "antigravity", "brain", "conv-1", "scratch")), null);
+    assert.equal(resolveProject(join(homedir(), ".gemini", "antigravity-cli")), null);
+    assert.equal(resolveProject(join(homedir(), ".gemini", "antigravity-ide")), null);
+    assert.equal(isNonProjectDir(dir), false, "dedicated temp subdirectory remains a valid workspace");
+
+    // If cwd is a non-project dir (e.g. home root) but workspacePaths carries a real workspace, pick the real workspace.
+    const fromFallback = resolveProject(homedir(), [dir]);
+    assert.ok(fromFallback);
+    assert.equal(fromFallback.key, resolved.key);
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

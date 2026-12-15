@@ -1,5 +1,6 @@
 import { createHash } from "node:crypto";
 import { existsSync, lstatSync, readdirSync, readFileSync, realpathSync, statSync } from "node:fs";
+import { homedir, tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 
 import { normalizePathCase } from "./runtime.mjs";
@@ -106,6 +107,45 @@ function findGitInfo(startDir) {
 
 export const USER_SCOPE_KEY = "_user";
 
+function isWithinOrEqual(dirNorm, parentNorm) {
+  if (!dirNorm || !parentNorm) return false;
+  if (dirNorm === parentNorm) return true;
+  const rel = relative(parentNorm, dirNorm);
+  return Boolean(rel) && !/^\.\.(?:[\\/]|$)/.test(rel) && !isAbsolute(rel);
+}
+
+/**
+ * Treat non-project locations (filesystem root, home directory root, system temp root,
+ * and Antigravity's own `~/.gemini/antigravity*` / `~/.gemini/scratch` app directories)
+ * as projectless so casual or scratch sessions never create junk project folders.
+ * Dedicated subdirectories under `$HOME` (e.g. `~/Projects/app`) or temp dirs (e.g. `/tmp/demo`)
+ * remain valid project workspaces.
+ */
+export function isNonProjectDir(dir, { homeDir = homedir(), tempDir = tmpdir(), env = process.env } = {}) {
+  const raw = String(dir || "").trim();
+  if (!raw) return true;
+  const abs = safeRealpath(raw);
+  if (dirname(abs) === abs) return true;
+
+  const norm = normalizeForPrefix(abs);
+  const exactDeny = new Set();
+  for (const p of [homeDir, tempDir, process.platform !== "win32" ? "/tmp" : "", env?.TMPDIR, env?.TEMP, env?.TMP]) {
+    const cleaned = String(p || "").trim();
+    if (cleaned) exactDeny.add(normalizeForPrefix(cleaned));
+  }
+  if (exactDeny.has(norm)) return true;
+
+  if (homeDir) {
+    const geminiDir = join(homeDir, ".gemini");
+    for (const sub of ["antigravity", "antigravity-ide", "antigravity-cli", "scratch"]) {
+      if (isWithinOrEqual(norm, normalizeForPrefix(join(geminiDir, sub)))) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 function findExistingProjectKeyByRoot(projectsDir, project) {
   if (!projectsDir || !project || !existsSync(projectsDir)) return "";
   const targetRoots = new Set(
@@ -167,11 +207,14 @@ function findExistingProjectKeyByRoot(projectsDir, project) {
  * remote renames, or SSH host-alias changes without moving files).
  */
 export function resolveProject(cwd, workspacePaths = [], { projectsDir = "" } = {}) {
-  const fromCwd = typeof cwd === "string" ? cwd.trim() : "";
-  const fromWorkspaces = Array.isArray(workspacePaths)
-    ? workspacePaths.find((p) => typeof p === "string" && p.trim())?.trim() || ""
-    : "";
-  const candidate = fromCwd || fromWorkspaces;
+  const rawCandidates = [];
+  if (typeof cwd === "string" && cwd.trim()) rawCandidates.push(cwd.trim());
+  if (Array.isArray(workspacePaths)) {
+    for (const p of workspacePaths) {
+      if (typeof p === "string" && p.trim()) rawCandidates.push(p.trim());
+    }
+  }
+  const candidate = rawCandidates.find((p) => !isNonProjectDir(p)) || "";
   if (!candidate) return null;
 
   const absDir = safeRealpath(candidate);

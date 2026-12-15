@@ -16,6 +16,7 @@ import {
   applyMemoryPatch,
   atomicWriteJson,
   clearPendingExtract,
+  composeTopicContent,
   consumePendingTurns,
   createDreamSnapshot,
   listPendingBatchesSync,
@@ -24,6 +25,7 @@ import {
   readMemorySnapshot,
   recordBackgroundSaveNotice,
   recordSessionActivity,
+  sanitizeTopicFilename,
   savePendingExtract,
   selectPendingBatchesForBackground,
 } from "./store.mjs";
@@ -263,6 +265,99 @@ export function shouldTriggerDream({ snapshot, config, force = false, now = Date
   return { run: true, reason: "threshold_met" };
 }
 
+const DREAM_MIN_GUARD_BYTES = 500;
+const DREAM_MAX_TOTAL_SHRINK_RATIO = 0.5;
+
+function stripGeneratedTopicIndex(memoryMd) {
+  const lines = String(memoryMd || "").split("\n");
+  const start = lines.findIndex((l) => /^##\s+Topic Index\s*$/i.test(l));
+  if (start < 0) return String(memoryMd || "").trim();
+  let end = lines.length;
+  for (let i = start + 1; i < lines.length; i += 1) {
+    if (lines[i].trim() && !/^\s*[-*]\s*\[[^\]]*\]\([^)]*\)/.test(lines[i])) {
+      end = i;
+      break;
+    }
+  }
+  return [...lines.slice(0, start), ...lines.slice(end)].join("\n").trim();
+}
+
+/**
+ * Pre-write anti-wipeout check for Auto Dream patches.
+ * Simulates the post-Dream project memory state (excluding auto-regenerated `## Topic Index`)
+ * and rejects destructive wipes or >50% total shrinkage on substantial memory before touching disk.
+ */
+export function validateDreamPatch(snapshot, patch) {
+  if (!patch || patch.noop) return { ok: true };
+
+  const beforeMemory = stripGeneratedTopicIndex(snapshot?.memoryMd || "");
+  const afterMemory = stripGeneratedTopicIndex(
+    typeof patch.memory_md === "string" && patch.memory_md.trim()
+      ? patch.memory_md
+      : typeof patch.memory_append === "string" && patch.memory_append.trim()
+        ? `${beforeMemory}\n\n${patch.memory_append.trim()}`
+        : beforeMemory,
+  );
+
+  const beforeTopics = new Map();
+  for (const [file, content] of Object.entries(snapshot?.topics || {})) {
+    const safeFile = sanitizeTopicFilename(file);
+    const text = String(content || "").trim();
+    if (safeFile && text) beforeTopics.set(safeFile, text);
+  }
+  const afterTopics = new Map(beforeTopics);
+  for (const item of patch.topics || []) {
+    if (!item || typeof item !== "object") continue;
+    const safeFile = sanitizeTopicFilename(item.file);
+    if (!safeFile) continue;
+    if (item.action === "delete") {
+      afterTopics.delete(safeFile);
+      continue;
+    }
+    const content = typeof item.content === "string" ? item.content.trim() : "";
+    if (!content) continue;
+    const existing = afterTopics.get(safeFile) || "";
+    const composed = composeTopicContent({
+      existing,
+      content,
+      mode: item.action === "append" ? "append" : "write",
+      description: typeof item.description === "string" ? item.description : "",
+    }).trim();
+    if (composed) afterTopics.set(safeFile, composed);
+  }
+
+  const byteLen = (s) => Buffer.byteLength(String(s || ""), "utf8");
+  const beforeTopicBytes = [...beforeTopics.values()].reduce((sum, v) => sum + byteLen(v), 0);
+  const afterTopicBytes = [...afterTopics.values()].reduce((sum, v) => sum + byteLen(v), 0);
+  const beforeTotalBytes = byteLen(beforeMemory) + beforeTopicBytes;
+  const afterTotalBytes = byteLen(afterMemory) + afterTopicBytes;
+  const stats = {
+    beforeTopics: beforeTopics.size,
+    afterTopics: afterTopics.size,
+    beforeTotalBytes,
+    afterTotalBytes,
+  };
+
+  if (beforeTotalBytes > 0 && afterTotalBytes === 0) {
+    return { ok: false, reason: "anti-wipeout guard rejected consolidation: would wipe all project memory", stats };
+  }
+  if (beforeTopics.size >= 2 && afterTopics.size === 0) {
+    return {
+      ok: false,
+      reason: `anti-wipeout guard rejected consolidation: would delete all ${beforeTopics.size} topic files`,
+      stats,
+    };
+  }
+  if (beforeTotalBytes >= DREAM_MIN_GUARD_BYTES && afterTotalBytes < Math.floor(beforeTotalBytes * DREAM_MAX_TOTAL_SHRINK_RATIO)) {
+    return {
+      ok: false,
+      reason: `anti-wipeout guard rejected consolidation: project memory shrank from ${beforeTotalBytes} to ${afterTotalBytes} bytes (>50% reduction)`,
+      stats,
+    };
+  }
+  return { ok: true, stats };
+}
+
 export async function runAutoDreamForProject(
   project,
   { config, paths, env = process.env, sourceTranscriptPath = "", force = false, runModel = runExtractionModel, signal = null } = {},
@@ -304,7 +399,7 @@ export async function runAutoDreamForProject(
 
     let patch;
     try {
-      patch = parseJsonResponse(output);
+      patch = parseJsonResponse(output, { projectOnly: true });
     } catch (err) {
       await recordRunnerOutcome(paths, backend, { ok: false, error: `dream parse failed: ${err?.message || String(err)}` });
       throw err;
@@ -312,6 +407,17 @@ export async function runAutoDreamForProject(
     await recordRunnerOutcome(paths, backend, { ok: true });
     let applied = null;
     if (!patch.noop) {
+      const guard = validateDreamPatch(snapshot, patch);
+      if (!guard.ok) {
+        await logger.warn("dream_rejected_anti_wipeout", {
+          projectKey: project.key,
+          backend,
+          reason: guard.reason,
+          ...guard.stats,
+          snapshotDir,
+        });
+        return { status: "rejected", reason: guard.reason, backend, snapshotDir, stats: guard.stats };
+      }
       applied = await applyMemoryPatch(paths, project, patch, { expectedMtimes: snapshot.fileMtimes });
       if (applied.conflicts.length > 0) {
         await logger.warn("dream_conflict_retry_later", {
@@ -333,6 +439,7 @@ export async function runAutoDreamForProject(
       backend,
       noop: patch.noop,
       reason: patch.reason,
+      ...(patch.ignoredUserScope ? { ignoredUserScope: true } : {}),
       snapshotDir,
       applied,
     });

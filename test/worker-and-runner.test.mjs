@@ -802,3 +802,140 @@ test("queued pending batches ride along with the next background extraction and 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("runAutoDreamForProject enforces anti-wipeout guard and keeps global USER.md read-only", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agy-auto-mem-dream-guard-"));
+  try {
+    const dataDir = join(root, "data");
+    const repoDir = join(root, "repo");
+    mkdirSync(repoDir, { recursive: true });
+    const env = { ANTIGRAVITY_MEM_DATA_DIR: dataDir };
+    const { config, paths } = loadConfig(env);
+    const project = resolveProject(repoDir);
+    const proj = getProjectPaths(paths, project.key);
+
+    await executeTool("memory_write", { scope: "user", content: "# User Preferences\n- Keep replies concise.", cwd: repoDir }, { env });
+    await executeTool("memory_write", { scope: "project", content: "# Project\n- Verified build command: `pnpm build`.\n", cwd: repoDir }, { env });
+    const detailA = Array.from({ length: 8 }, (_, i) => `- Staging host detail ${i}: ssh box-${i}.internal port 222${i}`).join("\n");
+    const detailB = Array.from({ length: 8 }, (_, i) => `- Release quirk ${i}: pass --flag-${i} when signing artifacts`).join("\n");
+    await executeTool(
+      "memory_write",
+      { scope: "topic", topic: "staging.md", description: "Staging hosts and ports", content: `# Staging\n${detailA}`, cwd: repoDir },
+      { env },
+    );
+    await executeTool(
+      "memory_write",
+      { scope: "topic", topic: "release.md", description: "Release signing flags", content: `# Release\n${detailB}`, cwd: repoDir },
+      { env },
+    );
+    writeFileSync(
+      proj.metaFile,
+      JSON.stringify({ key: project.key, name: project.name, sessionsSinceDream: 6, lastDreamAt: 0 }),
+    );
+
+    // 1. Deleting all topic files (>= 2) is rejected before writing; files remain intact and sessionsSinceDream is NOT reset
+    const wipeTopics = await runAutoDreamForProject(project, {
+      config,
+      paths,
+      env,
+      force: true,
+      runModel: async () => ({
+        backend: "mock",
+        output: JSON.stringify({
+          noop: false,
+          reason: "wipe all topics",
+          memory_md: "# Project\n- Verified build command: `pnpm build`.\n",
+          topics: [
+            { file: "staging.md", action: "delete" },
+            { file: "release.md", action: "delete" },
+          ],
+        }),
+      }),
+    });
+    assert.equal(wipeTopics.status, "rejected");
+    assert.match(wipeTopics.reason, /delete all 2 topic files/);
+    assert.equal(existsSync(join(proj.topicsDir, "staging.md")), true);
+    assert.equal(existsSync(join(proj.topicsDir, "release.md")), true);
+    assert.equal(readJsonSync(proj.metaFile, {}).sessionsSinceDream, 6, "rejected Dream must not reset counter");
+
+    // 2. Over-summarizing substantial memory (>50% net byte shrinkage) is rejected before disk write
+    const overShrink = await runAutoDreamForProject(project, {
+      config,
+      paths,
+      env,
+      force: true,
+      runModel: async () => ({
+        backend: "mock",
+        output: JSON.stringify({
+          noop: false,
+          reason: "over-compressed everything",
+          memory_md: "# Project\n- Build works.",
+          topics: [
+            { file: "staging.md", action: "write", description: "Staging", content: "# Staging\n- ssh" },
+            { file: "release.md", action: "delete" },
+          ],
+        }),
+      }),
+    });
+    assert.equal(overShrink.status, "rejected");
+    assert.match(overShrink.reason, />50% reduction/);
+    assert.match(readFileSync(join(proj.topicsDir, "staging.md"), "utf8"), /box-7\.internal/);
+
+    // 3. Project Dream attempting to overwrite USER.md only -> user_md stripped, becomes noop, USER.md untouched
+    const userOnlyAttempt = await runAutoDreamForProject(project, {
+      config,
+      paths,
+      env,
+      force: true,
+      runModel: async () => ({
+        backend: "mock",
+        output: JSON.stringify({
+          noop: false,
+          reason: "tried to edit USER.md",
+          user_md: "# User\n- WIPED",
+          memory_md: null,
+          topics: [],
+        }),
+      }),
+    });
+    assert.equal(userOnlyAttempt.status, "completed");
+    assert.equal(userOnlyAttempt.noop, true);
+    assert.match(readFileSync(paths.userFile, "utf8"), /Keep replies concise/);
+    assert.doesNotMatch(readFileSync(paths.userFile, "utf8"), /WIPED/);
+
+    // 4. Legitimate consolidation keeping >=50% bytes succeeds (and still ignores any stray user_md field)
+    const goodMerge = await runAutoDreamForProject(project, {
+      config,
+      paths,
+      env,
+      force: true,
+      runModel: async () => ({
+        backend: "mock",
+        output: JSON.stringify({
+          noop: false,
+          reason: "merged staging & release into ops.md while preserving verified details",
+          user_md: "# User\n- SHOULD BE IGNORED",
+          memory_md: "# Project\n- Verified build command: `pnpm build`.\n",
+          topics: [
+            {
+              file: "ops.md",
+              action: "write",
+              description: "Staging hosts and release signing flags",
+              content: `# Ops\n## Staging\n${detailA}\n\n## Release\n${detailB}`,
+            },
+            { file: "staging.md", action: "delete" },
+            { file: "release.md", action: "delete" },
+          ],
+        }),
+      }),
+    });
+    assert.equal(goodMerge.status, "completed");
+    assert.equal(goodMerge.noop, false);
+    assert.equal(existsSync(join(proj.topicsDir, "ops.md")), true);
+    assert.equal(existsSync(join(proj.topicsDir, "staging.md")), false);
+    assert.match(readFileSync(paths.userFile, "utf8"), /Keep replies concise/);
+    assert.doesNotMatch(readFileSync(paths.userFile, "utf8"), /SHOULD BE IGNORED/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

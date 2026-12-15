@@ -185,15 +185,15 @@ CONSOLIDATION GOALS:
 2. Aggressively prune PR changelogs, version-by-version release notes, and internal code implementation details (function/variable names obvious from reading the repo or \`git log\`).
 3. Keep \`MEMORY.md\` crisp, scannable, and strictly under 160 lines; move bulky details into focused \`topics/*.md\` files (one subject each, ideally <= 80 lines per topic). Fold any \`## Recent Additions\` bullets into the right sections. Do NOT write the \`## Topic Index\` section: it is regenerated automatically from each topic's \`description\`.
 4. Merge redundant topic files (emit \`"action": "delete"\` for obsolete ones), split catch-all topics that mix unrelated subjects, give every topic you write a concise one-line \`description\` (**under 100 chars**, matching the user's language while preserving key English commands/identifiers for bilingual recall), and remove stale/trivial noise.
-5. NEVER drop concrete, still-useful external access info, verified commands, platform/tool quirks, settled UX/architecture decisions, or standing user preferences just to shorten text.
-6. Keep \`USER.md\` concise (under 100 lines) and strictly cross-project (move project-specific facts out of \`USER.md\` into \`MEMORY.md\`).
+5. NEVER drop concrete, still-useful external access info, verified commands, platform/tool quirks, settled UX/architecture decisions, or standing user preferences just to shorten text. Do NOT over-summarize substantial memory (large net byte reductions >50% will be rejected).
+6. Do NOT modify \`USER.md\` during project Auto Dream (always set \`"user_md": null\`). Treat \`=== CURRENT USER.md ===\` below as read-only reference so you avoid duplicating global preferences into project files.
 7. If everything is already clean and compact, return \`{"noop": true, "reason": "already clean"}\`.
 
 OUTPUT JSON SCHEMA:
 {
   "noop": boolean,
   "reason": "short 1-line summary of consolidation changes",
-  "user_md": string | null,
+  "user_md": null,
   "memory_md": string | null,
   "topics": [
     { "file": "topic-name.md", "action": "write" | "delete", "description": "one line: what this topic covers", "content": "markdown body (omit for delete)" }
@@ -215,7 +215,7 @@ ${allTopics || "(none)"}
  * Extract and strictly validate a memory patch JSON object from raw model output.
  * Rejects error objects or empty non-noop envelopes so failed runs remain retryable.
  */
-export function parseJsonResponse(rawText, { additiveOnly = false, userOnly = false } = {}) {
+export function parseJsonResponse(rawText, { additiveOnly = false, userOnly = false, projectOnly = false } = {}) {
   const text = String(rawText || "").trim();
   if (!text) throw new Error("Empty model response");
 
@@ -292,7 +292,7 @@ export function parseJsonResponse(rawText, { additiveOnly = false, userOnly = fa
   let noop = parsed.noop === true;
   let userMd = str(parsed.user_md);
   let memoryMd = str(parsed.memory_md);
-  const userAppend = str(parsed.user_append);
+  let userAppend = str(parsed.user_append);
   let memoryAppend = str(parsed.memory_append);
   let reason = typeof parsed.reason === "string" ? parsed.reason : "";
 
@@ -304,8 +304,10 @@ export function parseJsonResponse(rawText, { additiveOnly = false, userOnly = fa
   // Background extraction may only ADD. Whole-file rewrites (and deletions) are reserved for Auto Dream,
   // which snapshots first, so a small model can never silently drop existing memory while "updating" it.
   const hadProjectScope = Boolean(memoryMd || memoryAppend || topics.length > 0);
+  const hadUserScope = Boolean(userMd || userAppend);
   let ignoredRewrite = false;
   let ignoredProjectScope = false;
+  let ignoredUserScope = false;
   let additiveTopics = topics;
   if (additiveOnly) {
     additiveTopics = topics.filter((t) => t.action !== "delete");
@@ -319,9 +321,23 @@ export function parseJsonResponse(rawText, { additiveOnly = false, userOnly = fa
     memoryAppend = null;
     additiveTopics = [];
   }
-  if ((additiveOnly || userOnly) && !noop && !(userMd || memoryMd || userAppend || memoryAppend || additiveTopics.length > 0)) {
+  if (projectOnly) {
+    ignoredUserScope = hadUserScope;
+    userMd = null;
+    userAppend = null;
+  }
+  if (
+    (additiveOnly || userOnly || projectOnly) &&
+    !noop &&
+    !(userMd || memoryMd || userAppend || memoryAppend || additiveTopics.length > 0)
+  ) {
     noop = true;
-    const label = ignoredProjectScope && !ignoredRewrite ? "ignored project-scoped patch" : "ignored non-additive patch";
+    const label =
+      ignoredProjectScope && !ignoredRewrite
+        ? "ignored project-scoped patch"
+        : ignoredUserScope && !ignoredRewrite
+          ? "ignored user-scoped patch"
+          : "ignored non-additive patch";
     reason = `${label}${reason ? `: ${reason}` : ""}`;
   }
 
@@ -335,5 +351,6 @@ export function parseJsonResponse(rawText, { additiveOnly = false, userOnly = fa
     topics: additiveTopics,
     ...(ignoredRewrite ? { ignoredRewrite: true } : {}),
     ...(ignoredProjectScope ? { ignoredProjectScope: true } : {}),
+    ...(ignoredUserScope ? { ignoredUserScope: true } : {}),
   };
 }

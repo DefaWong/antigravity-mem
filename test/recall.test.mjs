@@ -12,6 +12,7 @@ import {
   buildRecallBlock,
   loadRecallCandidates,
   selectRelevantSections,
+  splitCamelCase,
   splitSections,
   tokenize,
 } from "../src/recall.mjs";
@@ -358,5 +359,67 @@ test("pre-invocation hook recalls once per user request, dedupes across turns, a
     );
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("camelCase splitting improves code-symbol recall without inflating concept counts, and maxPerFile caps single-topic dominance", () => {
+  assert.deepEqual(splitCamelCase("PluginEnablementCache"), ["Plugin", "Enablement", "Cache"]);
+  assert.deepEqual(splitCamelCase("CFBundleIdentifier"), ["CF", "Bundle", "Identifier"]);
+  assert.deepEqual(splitCamelCase("HTTPServer"), ["HTTP", "Server"]);
+
+  const terms = tokenize("Inspect PluginEnablementCache and HTTPServer");
+  for (const expected of ["pluginenablementcache", "plugin", "enablement", "cache", "httpserver", "http", "server"]) {
+    assert.ok(terms.includes(expected), `expected token: ${expected}`);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "agm-recall-camel-cap-"));
+  try {
+    writeFileSync(
+      join(dir, "cache-internals.md"),
+      [
+        "---",
+        "description: PluginEnablementCache loading and invalidation internals",
+        "---",
+        "",
+        "## Cache loadLocked flow",
+        "- PluginEnablementCache refreshes from user config on mtime change.",
+        "",
+        "## Cache yield behavior",
+        "- PluginEnablementCache returns yielded=true when builtin memory plugin is enabled.",
+        "",
+        "## Cache reset rules",
+        "- PluginEnablementCache resets on logout and re-reads user config.",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "plugin-guide.md"),
+      [
+        "---",
+        "description: Plugin enablement and cache troubleshooting guide",
+        "---",
+        "",
+        "## Troubleshooting cache state",
+        "- Inspect plugin enablement cache status when toggling plugins.",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "misc.md"),
+      "## Generic config helper\n\nUses getConfig helper to read local defaults.\n",
+    );
+
+    const candidates = loadRecallCandidates(dir);
+
+    // Querying separated words matches the camelCase symbol, and maxPerFile=2 prevents cache-internals.md from taking all 3 slots.
+    const picked = selectRelevantSections("plugin enablement cache status", candidates).selected;
+    assert.equal(picked.length, 3);
+    const cacheCount = picked.filter((c) => c.file === "cache-internals.md").length;
+    const guideCount = picked.filter((c) => c.file === "plugin-guide.md").length;
+    assert.equal(cacheCount, 2, "at most 2 sections should come from one topic file");
+    assert.equal(guideCount, 1, "second matching topic should get the remaining slot");
+
+    // A lone short generic camelCase word (`getConfig`) must NOT pass the floor as 2 concepts (`get` is stopword, `config` is 1 concept).
+    assert.deepEqual(selectRelevantSections("getConfig", candidates).selected, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
   }
 });

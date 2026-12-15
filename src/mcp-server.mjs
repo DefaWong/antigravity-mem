@@ -14,6 +14,7 @@ import { loadConfig } from "./config.mjs";
 import { withLock } from "./lock.mjs";
 import { createLogger } from "./logger.mjs";
 import { USER_SCOPE_KEY, isExcludedWorkspace, resolveProject } from "./project.mjs";
+import { searchMemories } from "./recall.mjs";
 import { redactSecrets } from "./redact.mjs";
 import { resolveExtractionDiagnostics } from "./runner/index.mjs";
 import { isEntrypoint } from "./runtime.mjs";
@@ -36,7 +37,6 @@ import {
   resolvePendingClearArg,
   resolveUserFileForReadSync,
   sanitizeTopicFilename,
-  searchMemories,
 } from "./store.mjs";
 
 const SERVER_INFO = { name: "antigravity-mem", version: "0.5.1" };

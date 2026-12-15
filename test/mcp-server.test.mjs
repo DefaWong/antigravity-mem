@@ -525,3 +525,63 @@ test("MCP memory_write avoids cross-conversation attribution, separates lastMcpW
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("MCP memory_search matches unspaced Chinese queries, camelCase symbols, and caps hits per file", async () => {
+  const root = mkdtempSync(join(tmpdir(), "antigravity-mem-search-"));
+  try {
+    const dataDir = join(root, "data");
+    const repoDir = join(root, "demo-search");
+    mkdirSync(repoDir, { recursive: true });
+    const env = { ANTIGRAVITY_MEM_DATA_DIR: dataDir };
+
+    const callTool = async (name, args) => {
+      const res = await handleRpcMessage(
+        { jsonrpc: "2.0", id: 30, method: "tools/call", params: { name, arguments: args } },
+        { env },
+      );
+      assert.ok(!res.result.isError, res.result.content?.[0]?.text);
+      return JSON.parse(res.result.content[0].text);
+    };
+
+    await callTool("memory_write", {
+      scope: "topic",
+      topic: "upgrade-guide.md",
+      description: "本地软链安装与 MCP 常驻重启升级规范",
+      content: [
+        "## 本地软链生效边界",
+        "- Hooks 每次启动新进程，修改后立即生效。",
+        "",
+        "## 升级重启步骤",
+        "- 修改常驻服务后需重启 Antigravity 释放旧句柄。",
+        "",
+        "## 升级回滚检查",
+        "- 升级后检查软链指向以及常驻服务版本。",
+      ].join("\n"),
+      cwd: repoDir,
+    });
+    await callTool("memory_write", {
+      scope: "topic",
+      topic: "cache-symbol.md",
+      description: "PluginEnablementCache loading flow",
+      content: "## Internals\n- PluginEnablementCache reads UserConfig and caches enablement state on port 80.\n",
+      cwd: repoDir,
+    });
+
+    // 1. Unspaced Chinese query spanning heading/description/body matches cleanly (previously failed with whitespace split!)
+    const zhSearch = await callTool("memory_search", { query: "本地软链升级重启", cwd: repoDir });
+    assert.ok(zhSearch.count >= 1);
+    assert.equal(zhSearch.hits[0].topic, "upgrade-guide.md");
+    assert.ok(zhSearch.hits.filter((h) => h.topic === "upgrade-guide.md").length <= 2, "per-file cap <= 2");
+
+    // 2. Separated words match camelCase symbol in topic
+    const camelSearch = await callTool("memory_search", { query: "plugin enablement cache", cwd: repoDir });
+    assert.ok(camelSearch.count >= 1);
+    assert.equal(camelSearch.hits[0].topic, "cache-symbol.md");
+
+    // 3. Short numeric token (`80`) still matches via exact substring boost
+    const shortNum = await callTool("memory_search", { query: "port 80", cwd: repoDir });
+    assert.ok(shortNum.hits.some((h) => h.topic === "cache-symbol.md"));
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

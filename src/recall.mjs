@@ -1,8 +1,9 @@
 import { existsSync, lstatSync, readdirSync, readFileSync } from "node:fs";
+import { readdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 
 import { escapeMemoryTag, redactSecrets } from "./redact.mjs";
-import { parseTopicFile } from "./store.mjs";
+import { assertWithinDataDir, getProjectPaths, parseTopicFile, resolveUserFileForReadSync } from "./store.mjs";
 
 /**
  * Per-turn relevant-memory recall (mirrors Claude Code's `relevant_memories` attachment).
@@ -18,6 +19,8 @@ export const DEFAULT_RECALL_CONFIG = {
   enabled: true,
   // Maximum sections injected per user turn
   maxItems: 3,
+  // Maximum sections injected from any single topic file (prevents one big topic from hogging all slots)
+  maxPerFile: 2,
   // Per-section and total character budgets for injected recall content
   maxItemChars: 1500,
   maxTotalChars: 4500,
@@ -65,7 +68,22 @@ const CJK_RUN = /[㐀-䶿一-鿿豈-﫿]+/g;
 // Split CJK runs on grammatical particles so cross-word bigrams like "的输"/"动的"/"发的" are never indexed.
 // `过/把/被/给/让` are deliberately excluded: they form common technical words (过期, 过滤, 过程, 被动).
 const CJK_PARTICLE_SPLIT = /[的了着吗么呢吧啊呀哦哇嘛啦诶]/g;
-const LATIN_WORD = /[a-z0-9]+(?:[._\-/][a-z0-9]+)*/g;
+const LATIN_WORD = /[A-Za-z0-9]+(?:[._\-/][A-Za-z0-9]+)*/g;
+
+/** Split camelCase / PascalCase / acronym boundaries (`PluginEnablementCache` -> `Plugin`, `Enablement`, `Cache`). */
+export function splitCamelCase(token) {
+  return String(token || "")
+    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
+    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
+    .split(" ")
+    .filter(Boolean);
+}
+
+function isIndexableLatinPart(part) {
+  if (part.length < 2) return false;
+  if (/^\d+$/.test(part) && part.length < 4) return false;
+  return !EN_STOPWORDS.has(part);
+}
 
 function isSpecificToken(token) {
   // Specific identifiers (`box01`, `n200`, `remote_exec.py`, `192.0.2.10`, `cfbundleidentifier`) are strong
@@ -83,24 +101,36 @@ function isSpecificToken(token) {
  * when both match (resolved at scoring time via `pos`).
  */
 export function tokenizeDetailed(text) {
-  const lower = String(text || "").toLowerCase();
+  const raw = String(text || "");
   const tokens = [];
 
-  for (const match of lower.matchAll(LATIN_WORD)) {
-    const word = match[0];
-    const parts = word.split(/[._\-/]+/).filter(Boolean);
+  for (const match of raw.matchAll(LATIN_WORD)) {
+    const rawWord = match[0];
+    const word = rawWord.toLowerCase();
+    const rawParts = rawWord.split(/[._\-/]+/).filter(Boolean);
     const concept = `w:${word}`;
-    if (parts.length > 1 && word.length >= 3) tokens.push({ term: word, concept });
-    for (const part of parts) {
-      if (part.length < 2) continue;
-      if (/^\d+$/.test(part) && part.length < 4) continue;
-      if (EN_STOPWORDS.has(part)) continue;
-      tokens.push({ term: part, concept });
+    const emitted = new Set();
+    const emit = (term) => {
+      if (emitted.has(term)) return;
+      emitted.add(term);
+      tokens.push({ term, concept });
+    };
+    if (rawParts.length > 1 && word.length >= 3) emit(word);
+    for (const rawPart of rawParts) {
+      const lowerPart = rawPart.toLowerCase();
+      if (isIndexableLatinPart(lowerPart)) emit(lowerPart);
+      const camelParts = splitCamelCase(rawPart);
+      if (camelParts.length > 1) {
+        for (const cp of camelParts) {
+          const lowerCp = cp.toLowerCase();
+          if (isIndexableLatinPart(lowerCp)) emit(lowerCp);
+        }
+      }
     }
   }
 
   let runId = 0;
-  for (const match of lower.matchAll(CJK_RUN)) {
+  for (const match of raw.matchAll(CJK_RUN)) {
     for (const seg of match[0].split(CJK_PARTICLE_SPLIT)) {
       if (seg.length < 2) continue;
       const id = runId++;
@@ -187,17 +217,24 @@ export function splitSections(markdown, fallbackTitle = "") {
   let fenceMarker = "";
   let h1 = "";
   let h2 = "";
-  let current = { headingPath: [], lines: [] };
+  let current = { headingPath: [], lines: [], startLine: 1, firstBodyLine: 0 };
 
   const flush = () => {
     const body = current.lines.join("\n").trim();
     if (body) {
       const headingPath = current.headingPath.length > 0 ? current.headingPath : [h1 || fallbackTitle].filter(Boolean);
-      sections.push({ headingPath, heading: headingPath.join(" › "), body });
+      sections.push({
+        headingPath,
+        heading: headingPath.join(" › "),
+        body,
+        startLine: current.firstBodyLine || current.startLine,
+      });
     }
   };
 
-  for (const line of lines) {
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const lineNum = i + 1;
     const fence = line.match(/^\s*(`{3,}|~{3,})/);
     if (fence) {
       if (!inFence) {
@@ -206,6 +243,7 @@ export function splitSections(markdown, fallbackTitle = "") {
       } else if (fence[1][0] === fenceMarker) {
         inFence = false;
       }
+      if (!current.firstBodyLine) current.firstBodyLine = lineNum;
       current.lines.push(line);
       continue;
     }
@@ -218,19 +256,20 @@ export function splitSections(markdown, fallbackTitle = "") {
           flush();
           h1 = title;
           h2 = "";
-          current = { headingPath: [], lines: [] };
+          current = { headingPath: [], lines: [], startLine: lineNum, firstBodyLine: 0 };
           continue;
         }
         flush();
         if (level === 2) {
           h2 = title;
-          current = { headingPath: [title], lines: [] };
+          current = { headingPath: [title], lines: [], startLine: lineNum, firstBodyLine: 0 };
         } else {
-          current = { headingPath: h2 ? [h2, title] : [title], lines: [] };
+          current = { headingPath: h2 ? [h2, title] : [title], lines: [], startLine: lineNum, firstBodyLine: 0 };
         }
         continue;
       }
     }
+    if (!current.firstBodyLine && line.trim()) current.firstBodyLine = lineNum;
     current.lines.push(line);
   }
   flush();
@@ -377,9 +416,18 @@ export function selectRelevantSections(query, candidates, cfg = DEFAULT_RECALL_C
     return { queryTermCount: queryTerms.length, hitCount: ranked.length, topScore: ranked[0]?.score || 0, selected: [] };
   }
   const best = eligible[0].score;
-  const selected = eligible
-    .filter((c) => c.score >= best * merged.relativeCutoff)
-    .slice(0, Math.max(1, Number(merged.maxItems) || 3));
+  const maxItems = Math.max(1, Number(merged.maxItems) || 3);
+  const maxPerFile = Math.max(1, Number(merged.maxPerFile) || 2);
+  const perFileCount = new Map();
+  const selected = [];
+  for (const c of eligible) {
+    if (c.score < best * merged.relativeCutoff) break;
+    const seen = perFileCount.get(c.file) || 0;
+    if (seen >= maxPerFile) continue;
+    perFileCount.set(c.file, seen + 1);
+    selected.push(c);
+    if (selected.length >= maxItems) break;
+  }
   return { queryTermCount: queryTerms.length, hitCount: ranked.length, topScore: ranked[0]?.score || 0, selected };
 }
 
@@ -433,4 +481,199 @@ export function buildRecallBlock(project, selected, cfg = DEFAULT_RECALL_CONFIG)
     parts.join("\n\n"),
     "</antigravity-mem>",
   ].join("\n");
+}
+
+function locateBestSnippet(fileLines, startIdx, endIdx, lowerQuery, matchedTermSet) {
+  let bestIdx = startIdx;
+  let bestRank = -1;
+  for (let i = startIdx; i < endIdx; i += 1) {
+    const line = fileLines[i] || "";
+    const lower = line.toLowerCase();
+    let rank = 0;
+    if (lowerQuery && lower.includes(lowerQuery)) rank += 100;
+    if (matchedTermSet.size > 0) {
+      const lineTerms = new Set(tokenize(line));
+      for (const t of matchedTermSet) {
+        if (lineTerms.has(t)) rank += 1;
+      }
+    }
+    if (rank > bestRank) {
+      bestRank = rank;
+      bestIdx = i;
+    }
+  }
+  const s = Math.max(0, bestIdx - 1);
+  const e = Math.min(fileLines.length, bestIdx + 2);
+  return { line: bestIdx + 1, snippet: fileLines.slice(s, e).join("\n") };
+}
+
+/**
+ * Search across USER.md, current project MEMORY.md & topics/*.md (or all projects).
+ * Reuses the CJK-bigram + camelCase + BM25 recall engine alongside exact-substring boosts,
+ * with a per-file cap so one large file cannot dominate all results.
+ */
+export async function searchMemories(
+  paths,
+  project,
+  query,
+  { includeAllProjects = false, limit = 20, maxPerFile = 2 } = {},
+) {
+  const q = String(query || "").trim();
+  if (!q) return [];
+  const lowerQuery = q.toLowerCase();
+
+  const targets = [];
+  const readableUserFile = resolveUserFileForReadSync(paths);
+  if (readableUserFile) {
+    try {
+      targets.push({ scope: "user", label: "USER.md", filePath: assertWithinDataDir(paths.dataDir, readableUserFile) });
+    } catch {
+      // Skip unsafe path
+    }
+  }
+
+  const projectKeys = includeAllProjects
+    ? existsSync(paths.projectsDir)
+      ? (await readdir(paths.projectsDir).catch(() => [])).sort()
+      : []
+    : project?.key
+      ? [project.key]
+      : [];
+
+  for (const key of projectKeys) {
+    const proj = getProjectPaths(paths, key);
+    if (existsSync(proj.memoryFile)) {
+      try {
+        targets.push({
+          scope: "project",
+          projectKey: key,
+          label: `${key}/MEMORY.md`,
+          filePath: assertWithinDataDir(paths.dataDir, proj.memoryFile),
+        });
+      } catch {
+        // Skip unsafe path
+      }
+    }
+    if (existsSync(proj.topicsDir)) {
+      try {
+        const safeDir = assertWithinDataDir(paths.dataDir, proj.topicsDir);
+        const files = (await readdir(safeDir).catch(() => [])).filter((f) => f.endsWith(".md")).sort();
+        for (const file of files) {
+          try {
+            targets.push({
+              scope: "topic",
+              projectKey: key,
+              topic: file,
+              label: `${key}/topics/${file}`,
+              filePath: assertWithinDataDir(paths.dataDir, join(safeDir, file)),
+            });
+          } catch {
+            // Skip symlinked/escaping topic
+          }
+        }
+      } catch {
+        // Skip unsafe topicsDir
+      }
+    }
+  }
+
+  const candidates = [];
+  for (const target of targets) {
+    const content = await readFile(target.filePath, "utf8").catch(() => "");
+    if (!content.trim()) continue;
+    const fileLines = content.split("\n");
+    const isTopic = target.scope === "topic";
+    const { meta, body } = isTopic ? parseTopicFile(content) : { meta: {}, body: content };
+    const description = String(meta.description || "");
+    const prefix = content.slice(0, content.length - body.length);
+    const bodyOffsetLines = prefix ? (prefix.match(/\n/g) || []).length : 0;
+    const stem = isTopic ? target.topic.replace(/\.md$/, "") : target.label;
+
+    let sections = splitSections(body, stem);
+    if (sections.length === 0) {
+      sections = [{ headingPath: [stem], heading: stem, body: content.trim(), startLine: 1 }];
+    }
+
+    for (let sIdx = 0; sIdx < sections.length; sIdx += 1) {
+      const section = sections[sIdx];
+      const startIdx = Math.max(0, Math.min(fileLines.length - 1, bodyOffsetLines + (section.startLine || 1) - 1));
+      const nextSection = sections[sIdx + 1];
+      const endIdx = nextSection
+        ? Math.max(startIdx + 1, Math.min(fileLines.length, bodyOffsetLines + (nextSection.startLine || 1) - 1))
+        : fileLines.length;
+      const titleText = isTopic
+        ? `${stem.replace(/[-_]/g, " ")} ${description} ${section.heading}`
+        : section.heading;
+      const titleTokens = tokenize(titleText);
+      const terms = [...titleTokens, ...titleTokens, ...tokenize(section.body)];
+      candidates.push({
+        id: `${target.label}#${sIdx}:${section.heading}`,
+        file: target.label,
+        target,
+        heading: section.heading,
+        description,
+        body: section.body,
+        titleTerms: new Set(titleTokens),
+        terms,
+        fileLines,
+        startIdx,
+        endIdx,
+      });
+    }
+  }
+
+  if (candidates.length === 0) return [];
+
+  const { ranked } = scoreSections(q, candidates);
+  const scoredById = new Map();
+  for (const item of ranked) {
+    scoredById.set(item.id, item);
+  }
+
+  for (const c of candidates) {
+    const exactMatch =
+      c.body.toLowerCase().includes(lowerQuery) ||
+      c.heading.toLowerCase().includes(lowerQuery) ||
+      c.description.toLowerCase().includes(lowerQuery);
+    if (!exactMatch) continue;
+    const existing = scoredById.get(c.id);
+    if (existing) {
+      existing.score += 3;
+    } else {
+      scoredById.set(c.id, { ...c, score: 3, matched: [] });
+    }
+  }
+
+  const ordered = [...scoredById.values()].sort(
+    (a, b) => b.score - a.score || a.target.label.localeCompare(b.target.label) || a.startIdx - b.startIdx,
+  );
+
+  const maxLimit = Math.max(1, Math.min(50, Number(limit) || 20));
+  const perFileCap = Math.max(1, Number(maxPerFile) || 2);
+  const perFileCount = new Map();
+  const hits = [];
+
+  for (const item of ordered) {
+    const seen = perFileCount.get(item.file) || 0;
+    if (seen >= perFileCap) continue;
+    perFileCount.set(item.file, seen + 1);
+    const matchedTermSet = new Set((item.matched || []).map((m) => m.term));
+    const { line, snippet } = locateBestSnippet(
+      item.fileLines,
+      item.startIdx,
+      item.endIdx,
+      lowerQuery,
+      matchedTermSet,
+    );
+    hits.push({
+      ...item.target,
+      heading: item.heading,
+      line,
+      score: Math.round(item.score * 100) / 100,
+      snippet,
+    });
+    if (hits.length >= maxLimit) break;
+  }
+
+  return hits;
 }

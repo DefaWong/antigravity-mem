@@ -881,6 +881,81 @@ test("runAutoDreamForProject enforces anti-wipeout guard and keeps global USER.m
     assert.match(overShrink.reason, />50% reduction/);
     assert.match(readFileSync(join(proj.topicsDir, "staging.md"), "utf8"), /box-7\.internal/);
 
+    // 2b. Redacted MEMORY.md shrinkage (<private> block collapses on disk) is measured AFTER redaction and rejected
+    const redactedShrink = await runAutoDreamForProject(project, {
+      config,
+      paths,
+      env,
+      force: true,
+      runModel: async () => ({
+        backend: "mock",
+        output: JSON.stringify({
+          noop: false,
+          reason: "replace with private block",
+          memory_md: `# Project\n<private>${"x".repeat(2000)}</private>\n`,
+          topics: [
+            { file: "staging.md", action: "write", description: "Staging", content: "# Staging\n- ok" },
+            { file: "release.md", action: "delete" },
+          ],
+        }),
+      }),
+    });
+    assert.equal(redactedShrink.status, "rejected");
+    assert.match(redactedShrink.reason, />50% reduction/);
+
+    // 2c. Empty-after-formatting topic overwrite (e.g. "---\n\n---") is rejected instead of blanking the file
+    const blankTopic = await runAutoDreamForProject(project, {
+      config,
+      paths,
+      env,
+      force: true,
+      runModel: async () => ({
+        backend: "mock",
+        output: JSON.stringify({
+          noop: false,
+          reason: "blank frontmatter overwrite",
+          memory_md: null,
+          topics: [
+            { file: "staging.md", action: "write", content: "---\n\n---" },
+            { file: "release.md", action: "delete" },
+          ],
+        }),
+      }),
+    });
+    assert.equal(blankTopic.status, "rejected");
+    assert.match(blankTopic.reason, /empty content after formatting/);
+    assert.match(readFileSync(join(proj.topicsDir, "staging.md"), "utf8"), /box-7\.internal/);
+    assert.equal(existsSync(join(proj.topicsDir, "release.md")), true);
+
+    // 2d. Concurrent MCP deletion of untouched topic A while Dream deletes topic B is caught under project lock as conflict
+    const concurrentWipe = await runAutoDreamForProject(project, {
+      config,
+      paths,
+      env,
+      force: true,
+      runModel: async () => {
+        await executeTool("memory_delete", { scope: "topic", topic: "staging.md", cwd: repoDir }, { env });
+        return {
+          backend: "mock",
+          output: JSON.stringify({
+            noop: false,
+            reason: "delete release while assuming staging still exists",
+            memory_md: null,
+            topics: [{ file: "release.md", action: "delete" }],
+          }),
+        };
+      },
+    });
+    assert.equal(concurrentWipe.status, "conflict");
+    assert.ok(concurrentWipe.conflicts.includes("topics/staging.md"));
+    assert.equal(existsSync(join(proj.topicsDir, "release.md")), true, "release.md must survive when staging.md vanished concurrently");
+    // Restore staging.md for the remaining assertions below
+    await executeTool(
+      "memory_write",
+      { scope: "topic", topic: "staging.md", description: "Staging hosts and ports", content: `# Staging\n${detailA}`, cwd: repoDir },
+      { env },
+    );
+
     // 3. Project Dream attempting to overwrite USER.md only -> user_md stripped, becomes noop, USER.md untouched
     const userOnlyAttempt = await runAutoDreamForProject(project, {
       config,

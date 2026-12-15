@@ -13,6 +13,7 @@ import { redactSecrets } from "./redact.mjs";
 import { isAbortError, recordRunnerOutcome, runExtractionModel, selectBackend } from "./runner/index.mjs";
 import { isEntrypoint } from "./runtime.mjs";
 import {
+  appendToMemoryBody,
   applyMemoryPatch,
   atomicWriteJson,
   clearPendingExtract,
@@ -21,6 +22,7 @@ import {
   createDreamSnapshot,
   listPendingBatchesSync,
   markDreamCompleted,
+  parseTopicFile,
   readJsonSync,
   readMemorySnapshot,
   recordBackgroundSaveNotice,
@@ -287,17 +289,21 @@ function stripGeneratedTopicIndex(memoryMd) {
  * Simulates the post-Dream project memory state (excluding auto-regenerated `## Topic Index`)
  * and rejects destructive wipes or >50% total shrinkage on substantial memory before touching disk.
  */
-export function validateDreamPatch(snapshot, patch) {
+export function validateDreamPatch(snapshot, patch, projectName = "") {
   if (!patch || patch.noop) return { ok: true };
 
-  const beforeMemory = stripGeneratedTopicIndex(snapshot?.memoryMd || "");
-  const afterMemory = stripGeneratedTopicIndex(
-    typeof patch.memory_md === "string" && patch.memory_md.trim()
-      ? patch.memory_md
-      : typeof patch.memory_append === "string" && patch.memory_append.trim()
-        ? `${beforeMemory}\n\n${patch.memory_append.trim()}`
-        : beforeMemory,
-  );
+  const beforeMemoryRaw = String(snapshot?.memoryMd || "");
+  const beforeMemory = stripGeneratedTopicIndex(beforeMemoryRaw);
+  const hasMemoryUpdate = typeof patch.memory_md === "string" && Boolean(patch.memory_md.trim());
+  const memoryAppend = typeof patch.memory_append === "string" ? patch.memory_append.trim() : "";
+  let afterMemoryRaw = beforeMemoryRaw;
+  if (hasMemoryUpdate) {
+    afterMemoryRaw = `${redactSecrets(patch.memory_md.trim())}\n`;
+  }
+  if (memoryAppend) {
+    afterMemoryRaw = appendToMemoryBody(afterMemoryRaw, redactSecrets(memoryAppend), projectName);
+  }
+  const afterMemory = stripGeneratedTopicIndex(afterMemoryRaw);
 
   const beforeTopics = new Map();
   for (const [file, content] of Object.entries(snapshot?.topics || {})) {
@@ -323,7 +329,17 @@ export function validateDreamPatch(snapshot, patch) {
       mode: item.action === "append" ? "append" : "write",
       description: typeof item.description === "string" ? item.description : "",
     }).trim();
-    if (composed) afterTopics.set(safeFile, composed);
+    if (!composed || !parseTopicFile(composed).body.trim()) {
+      return {
+        ok: false,
+        reason: `anti-wipeout guard rejected consolidation: topic "${safeFile}" produced empty content after formatting`,
+        stats: {
+          beforeTopics: beforeTopics.size,
+          afterTopics: afterTopics.size - (afterTopics.has(safeFile) ? 1 : 0),
+        },
+      };
+    }
+    afterTopics.set(safeFile, composed);
   }
 
   const byteLen = (s) => Buffer.byteLength(String(s || ""), "utf8");
@@ -407,18 +423,11 @@ export async function runAutoDreamForProject(
     await recordRunnerOutcome(paths, backend, { ok: true });
     let applied = null;
     if (!patch.noop) {
-      const guard = validateDreamPatch(snapshot, patch);
-      if (!guard.ok) {
-        await logger.warn("dream_rejected_anti_wipeout", {
-          projectKey: project.key,
-          backend,
-          reason: guard.reason,
-          ...guard.stats,
-          snapshotDir,
-        });
-        return { status: "rejected", reason: guard.reason, backend, snapshotDir, stats: guard.stats };
-      }
-      applied = await applyMemoryPatch(paths, project, patch, { expectedMtimes: snapshot.fileMtimes });
+      applied = await applyMemoryPatch(paths, project, patch, {
+        expectedMtimes: snapshot.fileMtimes,
+        checkFullProjectSnapshot: true,
+        validateLocked: (liveSnapshot, candidatePatch) => validateDreamPatch(liveSnapshot, candidatePatch, project.name),
+      });
       if (applied.conflicts.length > 0) {
         await logger.warn("dream_conflict_retry_later", {
           projectKey: project.key,
@@ -426,6 +435,16 @@ export async function runAutoDreamForProject(
           snapshotDir,
         });
         return { status: "conflict", backend, conflicts: applied.conflicts, snapshotDir };
+      }
+      if (applied.rejected) {
+        await logger.warn("dream_rejected_anti_wipeout", {
+          projectKey: project.key,
+          backend,
+          reason: applied.rejected.reason,
+          ...applied.rejected.stats,
+          snapshotDir,
+        });
+        return { status: "rejected", reason: applied.rejected.reason, backend, snapshotDir, stats: applied.rejected.stats };
       }
     }
 

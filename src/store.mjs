@@ -1145,7 +1145,12 @@ export function appendToMemoryBody(memoryMd, addition, projectName = "", { headi
  * with secret redaction and all-or-nothing optimistic `expectedMtimes` conflict detection
  * so background patches never silently overwrite intervening MCP edits.
  */
-export async function applyMemoryPatch(paths, project, patch, { expectedMtimes = null } = {}) {
+export async function applyMemoryPatch(
+  paths,
+  project,
+  patch,
+  { expectedMtimes = null, checkFullProjectSnapshot = false, validateLocked = null } = {},
+) {
   const proj = project ? getProjectPaths(paths, project.key) : null;
   const applied = {
     userUpdated: false,
@@ -1190,16 +1195,50 @@ export async function applyMemoryPatch(paths, project, patch, { expectedMtimes =
       if (hasUserUpdate && fileMtimeMsSync(currentUserFile || paths.userFile) !== Number(expectedMtimes.userMd || 0)) {
         applied.conflicts.push("USER.md");
       }
-      if (proj && hasMemoryUpdate && fileMtimeMsSync(proj.memoryFile) !== Number(expectedMtimes.memoryMd || 0)) {
+      if (
+        proj &&
+        (hasMemoryUpdate || checkFullProjectSnapshot) &&
+        fileMtimeMsSync(proj.memoryFile) !== Number(expectedMtimes.memoryMd || 0)
+      ) {
         applied.conflicts.push("MEMORY.md");
       }
-      for (const op of topicOps) {
-        const expectedTopicMtime = Number(expectedMtimes.topics?.[op.safeFile] || 0);
-        if (op.action !== "append" && fileMtimeMsSync(op.target) !== expectedTopicMtime) {
-          applied.conflicts.push(`topics/${op.safeFile}`);
+      if (proj && checkFullProjectSnapshot) {
+        const expectedTopics = expectedMtimes.topics && typeof expectedMtimes.topics === "object" ? expectedMtimes.topics : {};
+        const diskFiles = existsSync(proj.topicsDir)
+          ? (await readdir(assertWithinDataDir(paths.dataDir, proj.topicsDir)).catch(() => []))
+              .filter((f) => f.endsWith(".md"))
+              .sort()
+          : [];
+        const allTopicNames = new Set([
+          ...Object.keys(expectedTopics),
+          ...diskFiles,
+          ...topicOps.map((op) => op.safeFile),
+        ]);
+        for (const file of allTopicNames) {
+          const target = assertWithinDataDir(paths.dataDir, join(proj.topicsDir, file));
+          const expectedTopicMtime = Number(expectedTopics[file] || 0);
+          if (fileMtimeMsSync(target) !== expectedTopicMtime) {
+            applied.conflicts.push(`topics/${file}`);
+          }
+        }
+      } else {
+        for (const op of topicOps) {
+          const expectedTopicMtime = Number(expectedMtimes.topics?.[op.safeFile] || 0);
+          if (op.action !== "append" && fileMtimeMsSync(op.target) !== expectedTopicMtime) {
+            applied.conflicts.push(`topics/${op.safeFile}`);
+          }
         }
       }
       if (applied.conflicts.length > 0) {
+        return;
+      }
+    }
+
+    if (typeof validateLocked === "function") {
+      const liveSnapshot = await readMemorySnapshot(paths, project);
+      const verdict = await validateLocked(liveSnapshot, patch);
+      if (verdict && verdict.ok === false) {
+        applied.rejected = verdict;
         return;
       }
     }

@@ -9,10 +9,10 @@ Lightweight, local-first, zero-dependency Markdown auto-memory & Auto Dream plug
 - **Plain Markdown source of truth** under `~/.antigravity-mem/` (Obsidian / VS Code / Git friendly)
 - **Sidecar + Hooks + Rules + Scoped Local MCP**:
   - `sidecars/worker`: lightweight background daemon holding `ANTIGRAVITY_LS_ADDRESS` and `ANTIGRAVITY_CSRF_TOKEN` strictly in memory (never written to disk), publishing a secret-free liveness heartbeat to `.state/sidecar.json` and draining `.state/jobs/` via `fs.watch` + fallback polling with dead-PID crash recovery
-  - `SessionStart`: instant local injection of `USER.md` + `MEMORY.md` index (deduplicating already-indexed topics); automatically dispatches silent Auto Dream when due in `headless:sidecar` mode (or attaches a non-intrusive `Auto Dream Ready` note when offline). In projectless (workspace-free) sessions, injects `USER.md` only (`<antigravity-mem scope="user">`) and never falls back to the plugin directory.
-  - `PreInvocation`: per-turn **relevant topic recall** — on each new user request, a zero-model lexical ranker (identifier tokens + CJK bigrams with compound-phrase awareness, normalized BM25, relevance floor) injects up to 3 matching `topics/*.md` sections with staleness notes, never repeating a section within a conversation; plus post-compaction index re-injection and optional one-time background save notices (`notifyBackgroundSaves`, off by default)
+  - `SessionStart`: instant local injection of `USER.md` + `MEMORY.md` index (deduplicating already-indexed topics); automatically dispatches silent Auto Dream when due in `headless:sidecar` mode (or attaches a non-intrusive `Auto Dream Ready` note when offline). In projectless sessions (no workspace, or home / temp / Antigravity app directories), injects `USER.md` only (`<antigravity-mem scope="user">`) and never falls back to the plugin directory.
+  - `PreInvocation`: per-turn **relevant topic recall** — on each new user request, a zero-model lexical ranker (camelCase-aware identifier tokens + particle-aware CJK bigrams, normalized BM25, relevance floor, per-file cap `maxPerFile`) injects up to 3 matching `topics/*.md` sections with staleness notes, skipping topics already read or written in the current compaction epoch and never repeating a section within a conversation; plus post-compaction index re-injection and optional one-time background save notices (`notifyBackgroundSaves`, off by default)
   - `rules/AGENTS.md`: teaches the agent when to recall topics on demand, when to proactively persist durable memory (infra, build/release/deploy workflows, debugging pitfalls, architecture & user-confirmed UX conventions, and follow-up revisions), and how to write bilingual descriptions for reliable recall
-  - `mcp_config.json` (`src/mcp-server.mjs`): zero-dependency Stdio MCP server strictly scoped to `~/.antigravity-mem/` (`memory_read`, `memory_search`, `memory_write`, `memory_delete`, `memory_status`, `memory_dream_snapshot`) with automatic secret redaction, explicit `batchId`/`batchIds` pending clearing, governance hints, and backlog warnings
+  - `mcp_config.json` (`src/mcp-server.mjs`): zero-dependency Stdio MCP server strictly scoped to `~/.antigravity-mem/` (`memory_read`, `memory_search`, `memory_write`, `memory_delete`, `memory_status`, `memory_dream_snapshot`) with CJK/camelCase-aware BM25 search, automatic secret redaction and tag escaping, explicit `batchId`/`batchIds` pending clearing, governance hints, and backlog warnings
   - Extraction input includes a condensed **tool-activity digest** (commands + exit codes + short output excerpts, including completed background tasks, file paths touched, and answers to agent questions) so infra access, working commands, and failure→fix pitfalls that only appear in tool calls are captured
   - `Stop`: zero-interruption — checks fine-grained `memory_write` coverage (user-only writes and mid-turn writes followed by further work don't drop project extraction); in projectless sessions, skips routine turns and only triggers user-only (`USER.md`) extraction on explicit "remember" intent; enqueues silent jobs to the Sidecar when active, or quietly saves redacted pending batches into `.state/pending/` with automatic TTL/count hygiene
 
@@ -52,7 +52,7 @@ Override with `ANTIGRAVITY_MEM_DATA_DIR`.
   ```
 
 - **The index maintains itself.** `MEMORY.md`'s `## Topic Index` is regenerated from the topic files' descriptions on every write or delete, so it can never drift from, or lose track of, what is stored. Existing hand-written index lines are reused as descriptions until a topic gets its own.
-- **Background extraction only adds.** It can create or append to topics and append bullets to `MEMORY.md` (under `## Recent Additions`) and `USER.md`; whole-file rewrites and deletions are reserved for Auto Dream, which snapshots first.
+- **Background extraction only adds.** It can create or append to topics and append bullets to `MEMORY.md` (under `## Recent Additions`) and `USER.md`; whole-file rewrites and deletions are reserved for Auto Dream, which snapshots first, enforces an anti-wipeout pre-write guard under lock, and keeps global `USER.md` read-only during project consolidation.
 
 ## Quick Start
 
@@ -89,6 +89,6 @@ No configuration is needed out of the box. Override any defaults if desired:
   "dreamMinSessions": 5,
   "extractToolActivity": true,
   "notifyBackgroundSaves": false,
-  "recall": { "enabled": true, "maxItems": 3, "maxItemChars": 1500, "maxTotalChars": 4500, "minScore": 1.0 }
+  "recall": { "enabled": true, "maxItems": 3, "maxPerFile": 2, "maxItemChars": 1500, "maxTotalChars": 4500, "minScore": 1.25 }
 }
 ```

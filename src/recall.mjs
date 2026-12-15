@@ -406,12 +406,19 @@ function passesFloor(candidate, cfg) {
 }
 
 /**
- * Select the sections to recall for `query`, excluding ids already recalled in this conversation.
+ * Select the sections to recall for `query`, excluding ids already recalled and topic files
+ * already read/written in the current compaction epoch.
  */
-export function selectRelevantSections(query, candidates, cfg = DEFAULT_RECALL_CONFIG, excludeIds = new Set()) {
+export function selectRelevantSections(
+  query,
+  candidates,
+  cfg = DEFAULT_RECALL_CONFIG,
+  excludeIds = new Set(),
+  excludeFiles = new Set(),
+) {
   const merged = { ...DEFAULT_RECALL_CONFIG, ...(cfg || {}) };
   const { queryTerms, ranked } = scoreSections(boundQuery(query, merged.maxQueryChars), candidates);
-  const eligible = ranked.filter((c) => !excludeIds.has(c.id) && passesFloor(c, merged));
+  const eligible = ranked.filter((c) => !excludeIds.has(c.id) && !excludeFiles.has(c.file) && passesFloor(c, merged));
   if (eligible.length === 0) {
     return { queryTermCount: queryTerms.length, hitCount: ranked.length, topScore: ranked[0]?.score || 0, selected: [] };
   }

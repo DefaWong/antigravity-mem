@@ -423,3 +423,74 @@ test("camelCase splitting improves code-symbol recall without inflating concept 
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("pre-invocation suppresses auto-recall for topics already read or written in the current compaction epoch", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agm-recall-touched-"));
+  try {
+    const dataDir = join(root, "data");
+    const repoDir = join(root, "repo");
+    mkdirSync(join(repoDir, ".git"), { recursive: true });
+    const env = { ANTIGRAVITY_MEM_DATA_DIR: dataDir };
+    const paths = getPaths(dataDir);
+    const project = resolveProject(repoDir);
+    const proj = getProjectPaths(paths, project.key);
+    mkdirSync(proj.topicsDir, { recursive: true });
+    writeFileSync(join(proj.topicsDir, "debugging.md"), DEBUG_MD);
+    writeFileSync(join(proj.topicsDir, "infra.md"), INFRA_MD);
+
+    const transcript = join(root, "transcript_full.jsonl");
+    const call = (invocationNum = 0) =>
+      handleHookEvent(
+        "pre-invocation",
+        { conversationId: "conv-touched", cwd: repoDir, invocationNum, transcriptPath: transcript },
+        { env },
+      );
+    const injected = (out) => out?.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+
+    // Turn 1: agent already read debugging.md directly and wrote infra.md via call_mcp_tool; failed read of missing.md is ignored.
+    const history =
+      userStep(0, "Check project setup") +
+      step(1, {
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        content: "",
+        tool_calls: [
+          { name: "memory_read", args: { scope: "topic", topic: "debugging.md" } },
+          {
+            name: "call_mcp_tool",
+            args: {
+              ServerName: "antigravity-mem_memory",
+              ToolName: "memory_write",
+              Arguments: { scope: "topic", topic: "infra.md", mode: "append", content: "- updated" },
+            },
+          },
+          { name: "memory_read", args: { scope: "topic", topic: "missing.md" } },
+        ],
+      }) +
+      step(2, { source: "MODEL", type: "GENERIC", content: '{"exists": true, "content": "..."}' }) +
+      step(3, { source: "MODEL", type: "GENERIC", content: '{"ok": true, "scope": "topic"}' }) +
+      step(4, { source: "MODEL", type: "GENERIC", content: '{"exists": false, "content": "(not found)"}' });
+
+    // Turn 2 asks about pnpm lockfile (debugging.md) and n200 (infra.md): both are already in context, so neither should be re-injected.
+    writeFileSync(transcript, history + userStep(5, "pnpm install lockfile error on n200"));
+    assert.deepEqual(await call(0), {});
+
+    const cursor = readJsonSync(cursorPathFor(paths, "conv-touched"), {});
+    assert.ok(cursor.touchedTopics.includes("debugging.md"));
+    assert.ok(cursor.touchedTopics.includes("infra.md"));
+    assert.ok(!cursor.touchedTopics.includes("missing.md"));
+
+    // After a CHECKPOINT compaction step, debugging.md becomes eligible for recall again.
+    writeFileSync(
+      transcript,
+      history +
+        userStep(5, "pnpm install lockfile error on n200") +
+        step(10, { source: "SYSTEM", type: "CHECKPOINT", content: "compacted" }) +
+        userStep(11, "pnpm install fails with lockfile error"),
+    );
+    const afterCompact = injected(await call(0));
+    assert.match(afterCompact, /pnpm version mismatch/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

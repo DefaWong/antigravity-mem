@@ -494,6 +494,81 @@ export function analyzeMemoryWritesSince(jsonl, afterStep = -1) {
   };
 }
 
+function extractMemoryTopicCallInfo(call) {
+  const name = String(call?.name || "").toLowerCase();
+  const args = parseJsonObjectLoose(call?.args || call?.arguments);
+  let toolKind = "";
+  let params = args;
+  if (name === "memory_read" || name.endsWith("memory_read")) {
+    toolKind = "read";
+  } else if (name === "memory_write" || name.endsWith("memory_write")) {
+    toolKind = "write";
+  } else if (name === "call_mcp_tool") {
+    const serverName = String(args.ServerName || args.serverName || "").replace(/^"|"$/g, "").toLowerCase();
+    const toolName = String(args.ToolName || args.toolName || "").replace(/^"|"$/g, "").toLowerCase();
+    if (!serverName || serverName.includes("antigravity-mem")) {
+      if (toolName === "memory_read") toolKind = "read";
+      else if (toolName === "memory_write") toolKind = "write";
+      params = parseJsonObjectLoose(args.Arguments || args.arguments);
+    }
+  }
+  if (!toolKind) return null;
+  const scope = String(params?.scope || "").trim().toLowerCase();
+  const rawTopic = String(params?.topic || "").trim();
+  if (scope !== "topic" || !rawTopic) return null;
+  const base = basename(rawTopic).toLowerCase();
+  const topic = base.endsWith(".md") ? base : `${base}.md`;
+  return { toolKind, topic };
+}
+
+/**
+ * Return topic filenames (e.g. `debugging.md`) that the agent already read or wrote successfully
+ * via MCP in the current compaction epoch (strictly after `afterStep` and any newer CHECKPOINT).
+ */
+export function extractTouchedTopicsInEpoch(jsonl, afterStep = -1) {
+  const steps = parseJsonlSteps(jsonl);
+  let epochStart = Number.isInteger(afterStep) ? afterStep : -1;
+  for (const step of steps) {
+    if (step.type === "CHECKPOINT" && step.source === "SYSTEM" && Number.isInteger(step.step_index)) {
+      if (step.step_index > epochStart) epochStart = step.step_index;
+    }
+  }
+
+  const touched = new Set();
+  for (let i = 0; i < steps.length; i += 1) {
+    const step = steps[i];
+    const index = Number(step.step_index);
+    if (!Number.isInteger(index) || index <= epochStart) continue;
+    const calls = Array.isArray(step.tool_calls) ? step.tool_calls : [];
+    const topicCalls = [];
+    for (let c = 0; c < calls.length; c += 1) {
+      const info = extractMemoryTopicCallInfo(calls[c]);
+      if (info) topicCalls.push({ callIdx: c, ...info });
+    }
+    if (topicCalls.length === 0) continue;
+
+    const resultSteps = [];
+    for (let j = i + 1; j < steps.length; j += 1) {
+      const next = steps[j];
+      if (next.type === "PLANNER_RESPONSE" || next.type === "USER_INPUT") break;
+      if (next.type !== "GENERIC") continue;
+      resultSteps.push(next);
+    }
+
+    for (const { callIdx, toolKind, topic } of topicCalls) {
+      const resStep = resultSteps[callIdx] || (topicCalls.length === 1 && calls.length === 1 ? resultSteps[0] : null);
+      if (!resStep) continue;
+      const status = String(resStep.status || "DONE");
+      if (status !== "DONE" || resStep.error) continue;
+      const body = String(resStep.content || "");
+      if (/Encountered error|"isError"\s*:\s*true|(?:^|\n)Error:\s/i.test(body)) continue;
+      if (toolKind === "read" && /"exists"\s*:\s*false/i.test(body)) continue;
+      touched.add(topic);
+    }
+  }
+  return touched;
+}
+
 /**
  * Check whether a *successful* `memory_write` MCP tool call occurred strictly after `afterStep`
  * in this conversation's transcript.

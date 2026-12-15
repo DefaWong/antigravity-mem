@@ -29,6 +29,7 @@ import {
 import {
   analyzeMemoryWritesSince,
   extractIncrementalTurns,
+  extractTouchedTopicsInEpoch,
   latestCheckpointStep,
   latestUserInputStep,
   readOpeningUserPromptSync,
@@ -260,8 +261,8 @@ export async function handleHookEvent(
     if (invocationNum === 0) {
       const checkpoint = latestCheckpointStep(readTranscriptSync(input.transcriptPath));
       if (checkpoint !== null && cursor.lastCheckpoint !== checkpoint) {
-        // Compaction drops previously injected recall blocks from context, so they become eligible again.
-        cursor = { ...cursor, lastCheckpoint: checkpoint, recalledIds: [] };
+        // Compaction drops previously injected recall blocks and earlier topic reads from context, so they become eligible again.
+        cursor = { ...cursor, lastCheckpoint: checkpoint, recalledIds: [], touchedTopics: [] };
         cursorChanged = true;
         const block = buildInjectionBlock(paths, project, config.inject);
         if (block) blocks.push(block);
@@ -280,9 +281,8 @@ export async function handleHookEvent(
     const wantsNotices = config.notifyBackgroundSaves === true;
 
     if (wantsRecall || wantsNotices) {
-      const latestUser = latestUserInputStep(
-        readTranscriptTailSync(input.transcriptPath, Number(recallCfg.transcriptTailBytes) || undefined),
-      );
+      const tailJsonl = readTranscriptTailSync(input.transcriptPath, Number(recallCfg.transcriptTailBytes) || undefined);
+      const latestUser = latestUserInputStep(tailJsonl);
       const lastRecallStep = Number.isInteger(cursor.lastRecallStep) ? cursor.lastRecallStep : -1;
       if (latestUser && latestUser.stepIndex > lastRecallStep) {
         cursor = { ...cursor, lastRecallStep: latestUser.stepIndex };
@@ -305,12 +305,24 @@ export async function handleHookEvent(
         if (wantsRecall && project) {
           const startedAt = performance.now();
           const already = new Set(Array.isArray(cursor.recalledIds) ? cursor.recalledIds : []);
+          const newlyTouched = extractTouchedTopicsInEpoch(
+            tailJsonl,
+            Number.isInteger(cursor.lastCheckpoint) ? cursor.lastCheckpoint : -1,
+          );
+          const touchedTopics = new Set([
+            ...(Array.isArray(cursor.touchedTopics) ? cursor.touchedTopics : []),
+            ...newlyTouched,
+          ]);
           const candidates = loadRecallCandidates(getProjectPaths(paths, project.key).topicsDir);
-          const result = selectRelevantSections(latestUser.content, candidates, recallCfg, already);
+          const result = selectRelevantSections(latestUser.content, candidates, recallCfg, already, touchedTopics);
           const block = buildRecallBlock(project, result.selected, recallCfg);
           if (block) blocks.push(block);
           const selectedIds = result.selected.map((c) => c.id);
-          cursor = { ...cursor, recalledIds: [...already, ...selectedIds].slice(-200) };
+          cursor = {
+            ...cursor,
+            recalledIds: [...already, ...selectedIds].slice(-200),
+            touchedTopics: [...touchedTopics].slice(-100),
+          };
           if (candidates.length > 0) {
             await logger.info("recall", {
               projectKey: project.key,
@@ -321,6 +333,7 @@ export async function handleHookEvent(
               queryTerms: result.queryTermCount,
               hits: result.hitCount,
               topScore: Math.round(result.topScore * 100) / 100,
+              ...(touchedTopics.size > 0 ? { suppressedTopics: [...touchedTopics] } : {}),
               selected: result.selected.map((c) => ({ id: c.id, score: Math.round(c.score * 100) / 100 })),
               tookMs: Math.round((performance.now() - startedAt) * 10) / 10,
               inputKeys: Object.keys(input || {}).sort(),

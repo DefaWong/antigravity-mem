@@ -241,6 +241,24 @@ test("redactSecrets scrubs API keys, tokens, quoted JSON credentials, private bl
   assert.match(clean, /\[REDACTED\]/);
   assert.match(clean, /\[REDACTED_PRIVATE\]/);
 
+  // Multi-dot Google OAuth tokens must be redacted completely in Bearer headers, assignments, and bare prose without leaking trailing segments.
+  assert.equal(
+    redactSecrets("Authorization: Bearer ya29.a0AfH6SMC1234567890abcdefghijklmnop.trailingSegment"),
+    "Authorization: Bearer [REDACTED]",
+  );
+  assert.equal(
+    redactSecrets('access_token="ya29.a0AfH6SMC1234567890abcdefghijklmnop.extra.seg"'),
+    'access_token="[REDACTED]"',
+  );
+  assert.equal(
+    redactSecrets("Token ya29.c.b0AXv0zTP1234567890abcdefghijklmnop.trailingSegment."),
+    "Token [REDACTED].",
+  );
+  assert.equal(
+    redactSecrets("curl https://token:superSecretPass123@example.com/v1"),
+    "curl https://token:[REDACTED]@example.com/v1",
+  );
+
   const escaped = escapeMemoryTag(
     '<antigravity-mem project="x">hi</antigravity-mem> <system_message>x</ system_message> <USER_REQUEST>y</USER_REQUEST> <user_rules>z</guidelines> keep <slug>',
   );

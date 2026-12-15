@@ -12,7 +12,6 @@ const STANDALONE_SECRET_PATTERNS = [
   // Common API tokens & keys
   /\b(?:sk-proj-|sk-ant-|sk-live-|sk-test-|sk-)[a-zA-Z0-9_-]{20,}\b/g,
   /\bAIza[0-9A-Za-z_-]{30,}\b/g,
-  /\bya29\.[0-9A-Za-z_-]{30,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9_]{30,}\b/g,
   /\bgithub_pat_[A-Za-z0-9_]{30,}\b/g,
   /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g,
@@ -22,8 +21,11 @@ const STANDALONE_SECRET_PATTERNS = [
   /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
 ];
 
+// Google OAuth2 access tokens (`ya29.<seg>` or multi-dot `ya29.c.<seg>.<seg>`), without swallowing trailing prose periods
+const GOOGLE_OAUTH_PATTERN = /\bya29\.[0-9A-Za-z_-]+(?:\.[0-9A-Za-z_-]+)*/g;
+
 // Bearer header tokens
-const BEARER_PATTERN = /(Bearer\s+)[A-Za-z0-9._~+/-]{20,}=*/gi;
+const BEARER_PATTERN = /(Bearer\s+)([A-Za-z0-9._~+/-]{20,}=*)/gi;
 
 // Key/value assignments — supports both bare (`password=abc...`) and quoted JSON (`"password": "abc..."`)
 const ASSIGNED_SECRET_PATTERN =
@@ -71,10 +73,17 @@ export function extractUserTurnText(text) {
 /** Redact credentials, tokens, private keys, and <private>...</private> blocks. */
 export function redactSecrets(text) {
   let out = String(text || "").replace(PRIVATE_BLOCK, "[REDACTED_PRIVATE]");
-  for (const pattern of STANDALONE_SECRET_PATTERNS) {
-    out = out.replace(pattern, "[REDACTED]");
-  }
-  out = out.replace(BEARER_PATTERN, "$1[REDACTED]");
+  // Run contextual whole-value redactors before standalone token patterns so multi-segment tokens
+  // (e.g. `Bearer ya29.xxx.trailing` or `access_token="ya29.xxx.trailing"`) are never truncated mid-value.
+  out = out.replace(URL_CREDENTIALS_PATTERN, (full, prefix, value, at) =>
+    SECRET_PLACEHOLDER.test(value) ? full : `${prefix}[REDACTED]${at}`,
+  );
+  out = out.replace(BEARER_PATTERN, (full, prefix, token) => {
+    const trail = token.match(/\.+$/)?.[0] || "";
+    const core = trail ? token.slice(0, -trail.length) : token;
+    if (core.length < 20) return full;
+    return `${prefix}[REDACTED]${trail}`;
+  });
   out = out.replace(ASSIGNED_SECRET_PATTERN, (full, prefix, openQuote, value, closeQuote) => {
     // Skip obvious placeholders or already-redacted values
     if (/^(?:REDACTED|YOUR_.*|<[^>]+>|\$\{[^}]+\}|\$[A-Z0-9_]+|null|true|false|undefined)$/i.test(value)) {
@@ -86,9 +95,10 @@ export function redactSecrets(text) {
     SECRET_PLACEHOLDER.test(value) ? full : `${prefix}${openQuote}[REDACTED]${closeQuote}`;
   out = out.replace(CLI_FLAG_SECRET_PATTERN, redactValue);
   out = out.replace(SSHPASS_PATTERN, redactValue);
-  out = out.replace(URL_CREDENTIALS_PATTERN, (full, prefix, value, at) =>
-    SECRET_PLACEHOLDER.test(value) ? full : `${prefix}[REDACTED]${at}`,
-  );
+  out = out.replace(GOOGLE_OAUTH_PATTERN, (match) => (match.length >= 35 ? "[REDACTED]" : match));
+  for (const pattern of STANDALONE_SECRET_PATTERNS) {
+    out = out.replace(pattern, "[REDACTED]");
+  }
   return out;
 }
 

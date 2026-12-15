@@ -234,7 +234,7 @@ test("end-to-end: Stop hook enqueues to live Sidecar -> ConversationService extr
     assert.equal(existsSync(topicPath), true, "Sidecar must extract and write topics/staging.md");
     assert.match(readFileSync(topicPath, "utf8"), /ssh staging-box/);
     assert.ok(rpcMethods.includes("CreateConversation"));
-    assert.ok(rpcMethods.includes("UpdateConversation"));
+    assert.ok(!rpcMethods.includes("UpdateConversation"), "must not prematurely archive a running temp conversation");
     assert.ok(rpcMethods.includes("DeleteConversation"));
 
     await daemon.stop();

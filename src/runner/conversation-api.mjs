@@ -133,14 +133,9 @@ export async function runViaConversationApi({
 
   // Enter cleanup scope immediately once conversationId exists so even registration/abort errors clean up.
   try {
-    // Archive in parallel with internal-session registration to minimize sidebar flash window.
-    await Promise.all([
-      registerInternalSession(paths.internalSessionsFile, conversationId),
-      callConversationRpc(lsAddress, csrfToken, "UpdateConversation", {
-        conversationId,
-        annotations: { archived: true },
-      }).catch(() => {}),
-    ]);
+    // Do NOT archive before the cascade finishes: starting in Antigravity 2.41.0, archiving a running
+    // conversation immediately cancels it (StopLoadedTree) before PLANNER_RESPONSE can be produced.
+    await registerInternalSession(paths.internalSessionsFile, conversationId);
 
     const deadline = Date.now() + (config.runnerTimeoutMs || 90_000);
     const pollMs = Math.max(250, Number(config.pollIntervalMs || 600));
@@ -191,6 +186,19 @@ export async function runViaConversationApi({
         5_000,
         null,
       ).catch((err) => logger?.warn?.("delete_temp_conversation_failed", { conversationId, err: err?.message }));
+    } else {
+      // Archive only after completion (or abort/error) so running extraction turns are never cancelled.
+      await callConversationRpc(
+        lsAddress,
+        csrfToken,
+        "UpdateConversation",
+        {
+          conversationId,
+          annotations: { archived: true },
+        },
+        5_000,
+        null,
+      ).catch((err) => logger?.warn?.("archive_temp_conversation_failed", { conversationId, err: err?.message }));
     }
   }
 }

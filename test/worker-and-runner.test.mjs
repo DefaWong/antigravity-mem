@@ -420,7 +420,7 @@ test("ConversationService auth failure opens circuit breaker, queues pending fal
   }
 });
 
-test("runViaConversationApi creates, archives, polls, reads transcript_full.jsonl, and deletes temp conversation even on early error", async () => {
+test("runViaConversationApi creates, polls without premature archive, reads transcript_full.jsonl, deletes or post-archives temp conversation, and cleans up on early error", async () => {
   const root = mkdtempSync(join(tmpdir(), "agy-auto-mem-convapi-"));
   const brainDir = join(root, "brain");
   const dataDir = join(root, "data");
@@ -487,16 +487,34 @@ test("runViaConversationApi creates, archives, polls, reads transcript_full.json
     assert.equal(reply, '{"noop": true, "reason": "ok"}');
     assert.deepEqual(
       rpcCalls.map((c) => c.method),
-      ["CreateConversation", "UpdateConversation", "GetConversation", "GetConversation", "DeleteConversation"],
+      ["CreateConversation", "GetConversation", "GetConversation", "DeleteConversation"],
     );
     assert.equal(rpcCalls[0].csrf, "test-csrf-token");
-    assert.equal(rpcCalls[1].parsed.annotations.archived, true);
-    assert.equal(rpcCalls[4].parsed.conversationId, "temp-worker-conv-999");
+    assert.equal(rpcCalls[3].parsed.conversationId, "temp-worker-conv-999");
 
     // Verify internal session ID was registered to prevent recursion
     const registry = JSON.parse(readFileSync(paths.internalSessionsFile, "utf8"));
     assert.ok(registry["temp-worker-conv-999"] > 0);
     assert.equal(readdirSync(paths.stateDir).includes("internal-sessions.json"), true);
+
+    // When keepInternalConversations is true, archive ONLY after polling finishes (never before) and skip DeleteConversation
+    rpcCalls.length = 0;
+    pollCount = 0;
+    const keptReply = await runViaConversationApi({
+      prompt: `${INTERNAL_SENTINEL}\nKeep archived after finish`,
+      model: "flash",
+      config: { ...config, keepInternalConversations: true },
+      paths,
+      sourceTranscriptPath: join(brainDir, "user-conv-1", ".system_generated", "logs", "transcript.jsonl"),
+      env,
+    });
+    assert.equal(keptReply, '{"noop": true, "reason": "ok"}');
+    assert.deepEqual(
+      rpcCalls.map((c) => c.method),
+      ["CreateConversation", "GetConversation", "GetConversation", "UpdateConversation"],
+    );
+    assert.equal(rpcCalls[3].parsed.conversationId, "temp-worker-conv-999");
+    assert.equal(rpcCalls[3].parsed.annotations.archived, true);
 
     // Even if registerInternalSession fails immediately after CreateConversation, DeleteConversation MUST still fire
     rpcCalls.length = 0;

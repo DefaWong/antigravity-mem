@@ -28,7 +28,9 @@ Write discipline:
 - Use `mode="append"` for `MEMORY.md` / `USER.md` too; reserve `mode="write"` for a deliberate full replacement that preserves every still-valid entry.
 - Never edit `## Topic Index` by hand: it is regenerated from the topic descriptions on every write.
 - **Do NOT overgeneralize**: a one-off task request (e.g., "show me the plan before editing this") is NOT a standing preference unless the user states it applies generally.
+- **Do NOT record uncommitted session edits as existing project state**: do not save files, APIs, or behavior created or modified only in the current session's uncommitted changes as established repo facts; save only verified pre-existing facts and explicitly confirmed decisions.
 - **Do NOT record (anti-bloat)**: PR changelogs, version-by-version release summaries, internal function/variable/field names obvious from reading the code or `git log`, duplicate facts already captured in existing memory, secrets/credentials/tokens, transient task progress, unverified guesses, or facts trivially obvious from `package.json`/`README.md`.
+- **Silent presentation**: use and maintain memory silently — never announce reading, searching, or saving memory, and do not mention memory file paths unless the user asks about memory (except when a background save notice or maintenance note below explicitly asks for a one-line mention).
 - When the user asks to **forget** or **correct** memory, use `memory_delete` or `memory_write` cleanly.
 
 ## Background Sync & Auto Dream

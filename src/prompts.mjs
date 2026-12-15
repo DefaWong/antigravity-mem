@@ -118,6 +118,7 @@ HOW TO READ \`### TOOL ACTIVITY\` BLOCKS:
 
 WHAT NOT TO REMEMBER (STRONG ANTI-BLOAT FILTER):
 - **NEVER write PR changelogs, version-by-version release notes, or summaries of what code was just edited** (internal function/helper/variable/field names, line numbers, test counts, or commit details that can be seen directly in the repo or \`git log\`).
+- **NEVER record files, APIs, or behavior created or modified only in the current session's uncommitted changes as established project state**; save only verified pre-existing facts and explicitly confirmed decisions.
 - **NEVER duplicate facts already covered in \`=== EXISTING topics/*.md ===\` or \`MEMORY.md\`** — check existing topics carefully first; if already covered, return \`"noop": true\`.
 - Transient task progress, greetings, generic programming knowledge, or routine Q&A/code-review back-and-forth.
 - One-off task instructions promoted into global preferences: e.g. if the user said "show me the plan before editing this", do NOT promote that to a standing user preference unless they explicitly said it applies generally.

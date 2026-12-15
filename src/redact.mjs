@@ -10,13 +10,16 @@ const STANDALONE_SECRET_PATTERNS = [
   // PEM private keys
   /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g,
   // Common API tokens & keys
-  /\b(?:sk-proj-|sk-ant-|sk-)[a-zA-Z0-9_-]{20,}\b/g,
+  /\b(?:sk-proj-|sk-ant-|sk-live-|sk-test-|sk-)[a-zA-Z0-9_-]{20,}\b/g,
   /\bAIza[0-9A-Za-z_-]{30,}\b/g,
+  /\bya29\.[0-9A-Za-z_-]{30,}\b/g,
   /\bgh[pousr]_[A-Za-z0-9_]{30,}\b/g,
   /\bgithub_pat_[A-Za-z0-9_]{30,}\b/g,
   /\bxox[baprs]-[0-9A-Za-z-]{10,}\b/g,
-  /\bAKIA[0-9A-Z]{16}\b/g,
+  /\b(?:AKIA|ASIA)[0-9A-Z]{16}\b/g,
   /\bglpat-[0-9A-Za-z_-]{20,}\b/g,
+  // Bare JWTs (3 dot-separated base64url segments starting with eyJ)
+  /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}\b/g,
 ];
 
 // Bearer header tokens
@@ -89,7 +92,10 @@ export function redactSecrets(text) {
   return out;
 }
 
-/** Escape closing tag so untrusted memory text cannot break out of <antigravity-mem>. */
+const RESERVED_BOUNDARY_TAG_RE =
+  /<(\s*\/?\s*(?:antigravity-mem|agent_memory|relevant_memories|memory_instructions|memory_session_notice|context_summary|system_message|user_request|user_rules|guidelines)\b[^>]*)>/gi;
+
+/** Escape <antigravity-mem> and Antigravity host reserved boundary tags so memory text cannot spoof system structure. */
 export function escapeMemoryTag(text) {
-  return String(text || "").replace(/<\/antigravity-mem>/gi, "&lt;/antigravity-mem&gt;");
+  return String(text || "").replace(RESERVED_BOUNDARY_TAG_RE, "&lt;$1&gt;");
 }

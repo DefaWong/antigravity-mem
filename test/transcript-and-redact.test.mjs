@@ -7,7 +7,7 @@ import { fileURLToPath } from "node:url";
 
 import { isExcludedWorkspace } from "../src/project.mjs";
 import { buildDreamPrompt, formatTurnsWithCount, parseJsonResponse } from "../src/prompts.mjs";
-import { extractUserTurnText, redactSecrets, stripInjectedMemory, unwrapUserRequest } from "../src/redact.mjs";
+import { escapeMemoryTag, extractUserTurnText, redactSecrets, stripInjectedMemory, unwrapUserRequest } from "../src/redact.mjs";
 import {
   analyzeMemoryWritesSince,
   extractIncrementalTurns,
@@ -218,6 +218,8 @@ test("latestCheckpointStep detects compaction checkpoints", () => {
 test("redactSecrets scrubs API keys, tokens, quoted JSON credentials, private blocks, and injected memory tags", () => {
   const input = [
     "My key is sk-proj-1234567890abcdefghijklmnop and AIzaSyA123456789012345678901234567890.",
+    "Google OAuth ya29.a0AfH6SMC1234567890abcdefghijklmnop and AWS STS ASIA1234567890ABCDEF.",
+    "Bare JWT eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.signature1234567890",
     "Authorization: Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.payload.sig",
     "api_key=supersecretvalue123456",
     '{"password": "my-json-password-99", "client_secret": "json-client-secret-77"}',
@@ -228,6 +230,8 @@ test("redactSecrets scrubs API keys, tokens, quoted JSON credentials, private bl
   const clean = redactSecrets(input);
   assert.doesNotMatch(clean, /sk-proj-/);
   assert.doesNotMatch(clean, /AIzaSy/);
+  assert.doesNotMatch(clean, /ya29\.a0/);
+  assert.doesNotMatch(clean, /ASIA1234567890ABCDEF/);
   assert.doesNotMatch(clean, /eyJhbGci/);
   assert.doesNotMatch(clean, /supersecretvalue/);
   assert.doesNotMatch(clean, /my-json-password-99/);
@@ -236,6 +240,14 @@ test("redactSecrets scrubs API keys, tokens, quoted JSON credentials, private bl
   assert.doesNotMatch(clean, /do not store this/);
   assert.match(clean, /\[REDACTED\]/);
   assert.match(clean, /\[REDACTED_PRIVATE\]/);
+
+  const escaped = escapeMemoryTag(
+    '<antigravity-mem project="x">hi</antigravity-mem> <system_message>x</ system_message> <USER_REQUEST>y</USER_REQUEST> <user_rules>z</guidelines> keep <slug>',
+  );
+  assert.doesNotMatch(escaped, /<(?:\/?\s*)?(?:antigravity-mem|system_message|USER_REQUEST|user_rules|guidelines)\b/i);
+  assert.match(escaped, /&lt;system_message&gt;/);
+  assert.match(escaped, /&lt;\/ system_message&gt;/);
+  assert.match(escaped, /keep <slug>/, "ordinary non-reserved angle placeholders remain untouched");
 
   assert.equal(stripInjectedMemory('before <antigravity-mem project="x">secret</antigravity-mem> after'), "before  after");
   assert.equal(unwrapUserRequest("<USER_REQUEST>\nhello\n</USER_REQUEST>\n<ADDITIONAL_METADATA>z</ADDITIONAL_METADATA>"), "hello");

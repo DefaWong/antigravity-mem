@@ -18,7 +18,7 @@ function slugify(name) {
   return cleaned || "workspace";
 }
 
-function safeRealpath(dir) {
+export function safeRealpath(dir) {
   const abs = resolve(dir);
   const nativeReal = typeof realpathSync.native === "function" ? realpathSync.native : realpathSync;
   try {

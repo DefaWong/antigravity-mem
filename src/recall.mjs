@@ -70,12 +70,10 @@ const CJK_RUN = /[㐀-䶿一-鿿豈-﫿]+/g;
 const CJK_PARTICLE_SPLIT = /[的了着吗么呢吧啊呀哦哇嘛啦诶]/g;
 const LATIN_WORD = /[A-Za-z0-9]+(?:[._\-/][A-Za-z0-9]+)*/g;
 
-/** Split camelCase / PascalCase / acronym boundaries (`PluginEnablementCache` -> `Plugin`, `Enablement`, `Cache`). */
+/** Split camelCase / PascalCase / acronym boundaries in linear O(n) time (`PluginEnablementCache` -> `Plugin`, `Enablement`, `Cache`). */
 export function splitCamelCase(token) {
   return String(token || "")
-    .replace(/([a-z0-9])([A-Z])/g, "$1 $2")
-    .replace(/([A-Z]+)([A-Z][a-z])/g, "$1 $2")
-    .split(" ")
+    .split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/)
     .filter(Boolean);
 }
 
@@ -217,17 +215,20 @@ export function splitSections(markdown, fallbackTitle = "") {
   let fenceMarker = "";
   let h1 = "";
   let h2 = "";
-  let current = { headingPath: [], lines: [], startLine: 1, firstBodyLine: 0 };
+  let current = { headingPath: [], lines: [], headingLine: 0, firstBodyLine: 0, lastContentLine: 0 };
 
-  const flush = () => {
+  const flush = (endLine) => {
     const body = current.lines.join("\n").trim();
     if (body) {
       const headingPath = current.headingPath.length > 0 ? current.headingPath : [h1 || fallbackTitle].filter(Boolean);
+      const startLine = current.headingLine || current.firstBodyLine || 1;
       sections.push({
         headingPath,
         heading: headingPath.join(" › "),
         body,
-        startLine: current.firstBodyLine || current.startLine,
+        headingLine: current.headingLine,
+        startLine,
+        endLine: Math.max(startLine, current.lastContentLine || endLine || startLine),
       });
     }
   };
@@ -244,6 +245,7 @@ export function splitSections(markdown, fallbackTitle = "") {
         inFence = false;
       }
       if (!current.firstBodyLine) current.firstBodyLine = lineNum;
+      current.lastContentLine = lineNum;
       current.lines.push(line);
       continue;
     }
@@ -253,26 +255,35 @@ export function splitSections(markdown, fallbackTitle = "") {
         const level = heading[1].length;
         const title = heading[2].trim();
         if (level === 1) {
-          flush();
+          flush(lineNum - 1);
           h1 = title;
           h2 = "";
-          current = { headingPath: [], lines: [], startLine: lineNum, firstBodyLine: 0 };
+          current = { headingPath: [], lines: [], headingLine: lineNum, firstBodyLine: 0, lastContentLine: 0 };
           continue;
         }
-        flush();
+        flush(lineNum - 1);
         if (level === 2) {
           h2 = title;
-          current = { headingPath: [title], lines: [], startLine: lineNum, firstBodyLine: 0 };
+          current = { headingPath: [title], lines: [], headingLine: lineNum, firstBodyLine: 0, lastContentLine: 0 };
         } else {
-          current = { headingPath: h2 ? [h2, title] : [title], lines: [], startLine: lineNum, firstBodyLine: 0 };
+          current = {
+            headingPath: h2 ? [h2, title] : [title],
+            lines: [],
+            headingLine: lineNum,
+            firstBodyLine: 0,
+            lastContentLine: 0,
+          };
         }
         continue;
       }
     }
-    if (!current.firstBodyLine && line.trim()) current.firstBodyLine = lineNum;
+    if (line.trim()) {
+      if (!current.firstBodyLine) current.firstBodyLine = lineNum;
+      current.lastContentLine = lineNum;
+    }
     current.lines.push(line);
   }
-  flush();
+  flush(lines.length);
   return sections;
 }
 
@@ -490,7 +501,7 @@ export function buildRecallBlock(project, selected, cfg = DEFAULT_RECALL_CONFIG)
   ].join("\n");
 }
 
-function locateBestSnippet(fileLines, startIdx, endIdx, lowerQuery, matchedTermSet) {
+function locateBestSnippet(fileLines, startIdx, endIdx, lowerQuery, matchedTermSet, descLineIdx = -1) {
   let bestIdx = startIdx;
   let bestRank = -1;
   for (let i = startIdx; i < endIdx; i += 1) {
@@ -509,9 +520,44 @@ function locateBestSnippet(fileLines, startIdx, endIdx, lowerQuery, matchedTermS
       bestIdx = i;
     }
   }
-  const s = Math.max(0, bestIdx - 1);
-  const e = Math.min(fileLines.length, bestIdx + 2);
+  // If the match came solely from the frontmatter description line, point to that line instead of an unrelated body line.
+  if (bestRank <= 0 && descLineIdx >= 0 && descLineIdx < fileLines.length) {
+    const descLine = fileLines[descLineIdx] || "";
+    const descLower = descLine.toLowerCase();
+    const descHit =
+      (lowerQuery && descLower.includes(lowerQuery)) ||
+      [...matchedTermSet].some((t) => new Set(tokenize(descLine)).has(t));
+    if (descHit) {
+      return { line: descLineIdx + 1, snippet: descLine };
+    }
+  }
+  const s = Math.max(startIdx, bestIdx - 1);
+  const e = Math.min(endIdx, bestIdx + 2);
   return { line: bestIdx + 1, snippet: fileLines.slice(s, e).join("\n") };
+}
+
+function collectStandaloneH1Headings(body) {
+  const lines = String(body || "").split("\n");
+  const found = [];
+  let inFence = false;
+  let fenceMarker = "";
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const fence = line.match(/^\s*(`{3,}|~{3,})/);
+    if (fence) {
+      if (!inFence) {
+        inFence = true;
+        fenceMarker = fence[1][0];
+      } else if (fence[1][0] === fenceMarker) {
+        inFence = false;
+      }
+      continue;
+    }
+    if (inFence) continue;
+    const h1 = line.match(/^#\s+(.+?)\s*#*\s*$/);
+    if (h1) found.push({ title: h1[1].trim(), lineNum: i + 1 });
+  }
+  return found;
 }
 
 /**
@@ -594,20 +640,26 @@ export async function searchMemories(
     const description = String(meta.description || "");
     const prefix = content.slice(0, content.length - body.length);
     const bodyOffsetLines = prefix ? (prefix.match(/\n/g) || []).length : 0;
+    const descLineIdx =
+      isTopic && bodyOffsetLines > 0
+        ? fileLines.slice(0, bodyOffsetLines).findIndex((l) => /^description\s*:/i.test(l))
+        : -1;
     const stem = isTopic ? target.topic.replace(/\.md$/, "") : target.label;
 
     let sections = splitSections(body, stem);
     if (sections.length === 0) {
-      sections = [{ headingPath: [stem], heading: stem, body: content.trim(), startLine: 1 }];
+      sections = [{ headingPath: [stem], heading: stem, body: content.trim(), startLine: 1, endLine: fileLines.length }];
     }
 
+    const coveredLines = new Set();
     for (let sIdx = 0; sIdx < sections.length; sIdx += 1) {
       const section = sections[sIdx];
       const startIdx = Math.max(0, Math.min(fileLines.length - 1, bodyOffsetLines + (section.startLine || 1) - 1));
-      const nextSection = sections[sIdx + 1];
-      const endIdx = nextSection
-        ? Math.max(startIdx + 1, Math.min(fileLines.length, bodyOffsetLines + (nextSection.startLine || 1) - 1))
-        : fileLines.length;
+      const endIdx = Math.max(
+        startIdx + 1,
+        Math.min(fileLines.length, bodyOffsetLines + (section.endLine || section.startLine || 1)),
+      );
+      for (let li = startIdx; li < endIdx; li += 1) coveredLines.add(li);
       const titleText = isTopic
         ? `${stem.replace(/[-_]/g, " ")} ${description} ${section.heading}`
         : section.heading;
@@ -625,6 +677,28 @@ export async function searchMemories(
         fileLines,
         startIdx,
         endIdx,
+        descLineIdx,
+      });
+    }
+
+    // Preserve file-level `# H1` lines that had no standalone body before the first `##` section.
+    for (const h1 of collectStandaloneH1Headings(body)) {
+      const lineIdx = bodyOffsetLines + h1.lineNum - 1;
+      if (lineIdx < 0 || lineIdx >= fileLines.length || coveredLines.has(lineIdx)) continue;
+      const titleTokens = tokenize(h1.title);
+      candidates.push({
+        id: `${target.label}#h1:${h1.lineNum}:${h1.title}`,
+        file: target.label,
+        target,
+        heading: h1.title,
+        description: "",
+        body: fileLines[lineIdx],
+        titleTerms: new Set(titleTokens),
+        terms: [...titleTokens, ...titleTokens],
+        fileLines,
+        startIdx: lineIdx,
+        endIdx: lineIdx + 1,
+        descLineIdx: -1,
       });
     }
   }
@@ -671,6 +745,7 @@ export async function searchMemories(
       item.endIdx,
       lowerQuery,
       matchedTermSet,
+      item.descLineIdx,
     );
     hits.push({
       ...item.target,

@@ -1,9 +1,11 @@
 import { closeSync, existsSync, fstatSync, openSync, readFileSync, readSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { homedir } from "node:os";
-import { basename, dirname, join } from "node:path";
+import { basename, dirname, isAbsolute, join } from "node:path";
 
+import { safeRealpath } from "./project.mjs";
 import { extractUserTurnText, stripInjectedMemory, unwrapUserRequest } from "./redact.mjs";
+import { sanitizeTopicFilename } from "./store.mjs";
 import {
   DEFAULT_TOOL_DIGEST_MAX_CHARS,
   extractBackgroundTaskLaunchFast,
@@ -494,6 +496,49 @@ export function analyzeMemoryWritesSince(jsonl, afterStep = -1) {
   };
 }
 
+function parseToolResultJson(body) {
+  const raw = String(body || "").trim();
+  if (!raw) return null;
+  const direct = parseJsonObjectLoose(raw);
+  if (Object.keys(direct).length > 0) return direct;
+  const start = raw.indexOf("{");
+  const end = raw.lastIndexOf("}");
+  if (start >= 0 && end > start) {
+    const sliced = parseJsonObjectLoose(raw.slice(start, end + 1));
+    if (Object.keys(sliced).length > 0) return sliced;
+  }
+  return null;
+}
+
+function parseToolResultMeta(body) {
+  const raw = String(body || "").trim();
+  if (!raw) return {};
+  const parsed = parseToolResultJson(raw);
+  if (parsed) return parsed;
+  const out = {};
+  const pick = (key) => {
+    const m = raw.match(new RegExp(`"${key}"\\s*:\\s*"((?:\\\\.|[^"\\\\])*)"`));
+    if (!m) return;
+    try {
+      out[key] = JSON.parse(`"${m[1]}"`);
+    } catch {
+      out[key] = m[1];
+    }
+  };
+  pick("path");
+  pick("projectKey");
+  pick("topic");
+  return out;
+}
+
+function normalizeComparableDir(dirPath) {
+  const raw = String(dirPath || "").trim();
+  if (!raw) return "";
+  const canonical = isAbsolute(raw) ? safeRealpath(raw) : raw;
+  const norm = canonical.replace(/\\/g, "/").replace(/\/+$/, "");
+  return process.platform === "win32" || process.platform === "darwin" ? norm.toLowerCase() : norm;
+}
+
 function extractMemoryTopicCallInfo(call) {
   const name = String(call?.name || "").toLowerCase();
   const args = parseJsonObjectLoose(call?.args || call?.arguments);
@@ -516,16 +561,17 @@ function extractMemoryTopicCallInfo(call) {
   const scope = String(params?.scope || "").trim().toLowerCase();
   const rawTopic = String(params?.topic || "").trim();
   if (scope !== "topic" || !rawTopic) return null;
-  const base = basename(rawTopic).toLowerCase();
-  const topic = base.endsWith(".md") ? base : `${base}.md`;
-  return { toolKind, topic };
+  const topic = sanitizeTopicFilename(rawTopic);
+  return topic ? { toolKind, topic } : null;
 }
 
 /**
- * Return topic filenames (e.g. `debugging.md`) that the agent already read or wrote successfully
- * via MCP in the current compaction epoch (strictly after `afterStep` and any newer CHECKPOINT).
+ * Return canonical topic filenames (e.g. `debugging.md`) that the agent already read or wrote
+ * successfully via MCP in the current compaction epoch (strictly after `afterStep` and any newer CHECKPOINT).
+ * When `projectKey` / `topicsDir` is supplied, tool results whose resolved `path` belongs to another
+ * project are ignored so reading project B's `deploy.md` never suppresses project A's `deploy.md`.
  */
-export function extractTouchedTopicsInEpoch(jsonl, afterStep = -1) {
+export function extractTouchedTopicsInEpoch(jsonl, afterStep = -1, { projectKey = "", topicsDir = "" } = {}) {
   const steps = parseJsonlSteps(jsonl);
   let epochStart = Number.isInteger(afterStep) ? afterStep : -1;
   for (const step of steps) {
@@ -534,6 +580,7 @@ export function extractTouchedTopicsInEpoch(jsonl, afterStep = -1) {
     }
   }
 
+  const expectedTopicsDir = topicsDir ? normalizeComparableDir(topicsDir) : "";
   const touched = new Set();
   for (let i = 0; i < steps.length; i += 1) {
     const step = steps[i];
@@ -563,7 +610,36 @@ export function extractTouchedTopicsInEpoch(jsonl, afterStep = -1) {
       const body = String(resStep.content || "");
       if (/Encountered error|"isError"\s*:\s*true|(?:^|\n)Error:\s/i.test(body)) continue;
       if (toolKind === "read" && /"exists"\s*:\s*false/i.test(body)) continue;
-      touched.add(topic);
+
+      const resObj = parseToolResultMeta(body);
+      let resolvedTopic = topic;
+      if (typeof resObj?.path === "string" && resObj.path.trim()) {
+        const normPath = resObj.path.trim().replace(/\\/g, "/");
+        const lastSlash = normPath.lastIndexOf("/");
+        const parentDir = lastSlash >= 0 ? normalizeComparableDir(normPath.slice(0, lastSlash)) : "";
+        const fileName = lastSlash >= 0 ? normPath.slice(lastSlash + 1) : normPath;
+        if (expectedTopicsDir && parentDir !== expectedTopicsDir) {
+          continue;
+        }
+        if (!expectedTopicsDir && projectKey) {
+          const marker = `/projects/${projectKey}/topics`;
+          if (parentDir.includes("/projects/") && !parentDir.endsWith(normalizeComparableDir(marker))) {
+            continue;
+          }
+        }
+        const sanitizedFromPath = sanitizeTopicFilename(fileName);
+        if (!sanitizedFromPath) continue;
+        resolvedTopic = sanitizedFromPath;
+      } else {
+        if (projectKey && typeof resObj?.projectKey === "string" && resObj.projectKey && resObj.projectKey !== projectKey) {
+          continue;
+        }
+        if (typeof resObj?.topic === "string" && resObj.topic.trim()) {
+          const sanitizedFromResult = sanitizeTopicFilename(resObj.topic);
+          if (sanitizedFromResult) resolvedTopic = sanitizedFromResult;
+        }
+      }
+      touched.add(resolvedTopic);
     }
   }
   return touched;

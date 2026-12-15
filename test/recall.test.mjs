@@ -6,7 +6,7 @@ import test from "node:test";
 
 import { getPaths } from "../src/config.mjs";
 import { handleHookEvent } from "../src/hook.mjs";
-import { resolveProject } from "../src/project.mjs";
+import { resolveProject, safeRealpath } from "../src/project.mjs";
 import {
   ageNote,
   buildRecallBlock,
@@ -362,10 +362,16 @@ test("pre-invocation hook recalls once per user request, dedupes across turns, a
   }
 });
 
-test("camelCase splitting improves code-symbol recall without inflating concept counts, and maxPerFile caps single-topic dominance", () => {
+test("camelCase splitting runs in linear time, improves code-symbol recall without inflating concept counts, and maxPerFile caps single-topic dominance", () => {
   assert.deepEqual(splitCamelCase("PluginEnablementCache"), ["Plugin", "Enablement", "Cache"]);
   assert.deepEqual(splitCamelCase("CFBundleIdentifier"), ["CF", "Bundle", "Identifier"]);
   assert.deepEqual(splitCamelCase("HTTPServer"), ["HTTP", "Server"]);
+
+  // Regression guard against quadratic backtracking on long uppercase runs.
+  const t0 = performance.now();
+  const longUpper = "A".repeat(20_000);
+  assert.deepEqual(splitCamelCase(longUpper), [longUpper]);
+  assert.ok(performance.now() - t0 < 200, "splitCamelCase must remain linear on long uppercase runs");
 
   const terms = tokenize("Inspect PluginEnablementCache and HTTPServer");
   for (const expected of ["pluginenablementcache", "plugin", "enablement", "cache", "httpserver", "http", "server"]) {
@@ -490,6 +496,103 @@ test("pre-invocation suppresses auto-recall for topics already read or written i
     );
     const afterCompact = injected(await call(0));
     assert.match(afterCompact, /pnpm version mismatch/);
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("touchedTopics scopes by project path, normalizes topic args, and survives >512KiB tool outputs", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agm-recall-touched-scope-"));
+  try {
+    const dataDir = join(root, "data");
+    const repoDir = join(root, "repo");
+    mkdirSync(join(repoDir, ".git"), { recursive: true });
+    const env = { ANTIGRAVITY_MEM_DATA_DIR: dataDir };
+    const paths = getPaths(dataDir);
+    const project = resolveProject(repoDir);
+    const proj = getProjectPaths(paths, project.key);
+    mkdirSync(proj.topicsDir, { recursive: true });
+    writeFileSync(join(proj.topicsDir, "debugging.md"), DEBUG_MD);
+    writeFileSync(
+      join(proj.topicsDir, "release-commands.md"),
+      "## Release signing\n\nRun `./scripts/release.sh pack --mandatory` on ci-release-box.\n",
+    );
+
+    const transcript = join(root, "transcript_full.jsonl");
+    const canonicalTopicsDir = safeRealpath(proj.topicsDir);
+
+    // 1. Cross-project read of `debugging.md` must NOT suppress current project's `debugging.md`,
+    //    while unnormalized arg `"Release Commands"` pointing to this project's realpath IS normalized & suppressed,
+    //    even after a >512 KiB tool output pushes the read outside the tail window.
+    const hugeOutput = "x".repeat(600_000);
+    const turn1 =
+      userStep(0, "Inspect cross-project notes and release commands") +
+      step(1, {
+        source: "MODEL",
+        type: "PLANNER_RESPONSE",
+        content: "",
+        tool_calls: [
+          { name: "memory_read", args: { scope: "topic", topic: "debugging.md", cwd: "/other/project" } },
+          { name: "memory_read", args: { scope: "topic", topic: "Release Commands", cwd: repoDir } },
+        ],
+      }) +
+      step(2, {
+        source: "MODEL",
+        type: "GENERIC",
+        content: JSON.stringify({
+          scope: "topic",
+          topic: "debugging.md",
+          path: join(paths.projectsDir, "other-project-deadbeef", "topics", "debugging.md"),
+          exists: true,
+          content: "other project debugging",
+        }),
+      }) +
+      step(3, {
+        source: "MODEL",
+        type: "GENERIC",
+        content: JSON.stringify({
+          scope: "topic",
+          topic: "release-commands.md",
+          path: join(canonicalTopicsDir, "release-commands.md"),
+          exists: true,
+          content: "release commands body",
+        }),
+      }) +
+      step(4, { source: "MODEL", type: "GENERIC", content: hugeOutput }) +
+      step(5, { source: "MODEL", type: "PLANNER_RESPONSE", content: "Done inspecting." });
+
+    writeFileSync(transcript, turn1);
+
+    // Stop hook persists touchedTopics from the full transcript even when the read is >512 KiB back.
+    await handleHookEvent(
+      "stop",
+      {
+        conversationId: "conv-scope",
+        cwd: repoDir,
+        transcriptPath: transcript,
+        fullyIdle: true,
+        terminationReason: "NO_TOOL_CALL",
+      },
+      { env },
+    );
+
+    const cursorAfterStop = readJsonSync(cursorPathFor(paths, "conv-scope"), {});
+    assert.ok(cursorAfterStop.touchedTopics.includes("release-commands.md"), "unnormalized topic arg must be normalized");
+    assert.ok(!cursorAfterStop.touchedTopics.includes("debugging.md"), "cross-project read must not suppress current project");
+
+    // Turn 2 arrives on invocation 1 (tail-only path): `release-commands.md` stays suppressed, `debugging.md` still recalls!
+    writeFileSync(
+      transcript,
+      turn1 + userStep(6, "pnpm install fails with lockfile error and release.sh --mandatory on ci-release-box"),
+    );
+    const out = await handleHookEvent(
+      "pre-invocation",
+      { conversationId: "conv-scope", cwd: repoDir, invocationNum: 1, transcriptPath: transcript },
+      { env },
+    );
+    const msg = out?.injectSteps?.[0]?.systemMessage?.systemMessage || "";
+    assert.match(msg, /pnpm version mismatch/, "current project debugging.md should still recall");
+    assert.doesNotMatch(msg, /ci-release-box/, "same-project release-commands.md must stay suppressed");
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

@@ -105,6 +105,21 @@ function dispatchWorker(paths, payload, env = process.env, backend = "") {
   child.unref();
 }
 
+function mergeTouchedTopics(cursor, jsonl, project, paths) {
+  if (!project) return Array.isArray(cursor.touchedTopics) ? cursor.touchedTopics : [];
+  const proj = getProjectPaths(paths, project.key);
+  const prevCheckpoint = Number.isInteger(cursor.lastCheckpoint) ? cursor.lastCheckpoint : -1;
+  const latestCp = latestCheckpointStep(jsonl);
+  const compacted = latestCp !== null && latestCp > prevCheckpoint;
+  const epochStart = compacted ? latestCp : prevCheckpoint;
+  const fresh = extractTouchedTopicsInEpoch(jsonl, epochStart, {
+    projectKey: project.key,
+    topicsDir: proj.topicsDir,
+  });
+  const base = compacted ? [] : Array.isArray(cursor.touchedTopics) ? cursor.touchedTopics : [];
+  return [...new Set([...base, ...fresh])].slice(-100);
+}
+
 export async function handleHookEvent(
   event,
   input,
@@ -258,8 +273,10 @@ export async function handleHookEvent(
     const invocationNum = Number(input?.invocationNum || 0);
 
     // 1. Re-inject the memory index once after AGY compacts the session (a new CHECKPOINT step appeared).
+    let fullJsonlForEpoch = "";
     if (invocationNum === 0) {
-      const checkpoint = latestCheckpointStep(readTranscriptSync(input.transcriptPath));
+      fullJsonlForEpoch = readTranscriptSync(input.transcriptPath);
+      const checkpoint = latestCheckpointStep(fullJsonlForEpoch);
       if (checkpoint !== null && cursor.lastCheckpoint !== checkpoint) {
         // Compaction drops previously injected recall blocks and earlier topic reads from context, so they become eligible again.
         cursor = { ...cursor, lastCheckpoint: checkpoint, recalledIds: [], touchedTopics: [] };
@@ -281,8 +298,10 @@ export async function handleHookEvent(
     const wantsNotices = config.notifyBackgroundSaves === true;
 
     if (wantsRecall || wantsNotices) {
-      const tailJsonl = readTranscriptTailSync(input.transcriptPath, Number(recallCfg.transcriptTailBytes) || undefined);
-      const latestUser = latestUserInputStep(tailJsonl);
+      const scanJsonl =
+        fullJsonlForEpoch ||
+        readTranscriptTailSync(input.transcriptPath, Number(recallCfg.transcriptTailBytes) || undefined);
+      const latestUser = latestUserInputStep(scanJsonl);
       const lastRecallStep = Number.isInteger(cursor.lastRecallStep) ? cursor.lastRecallStep : -1;
       if (latestUser && latestUser.stepIndex > lastRecallStep) {
         cursor = { ...cursor, lastRecallStep: latestUser.stepIndex };
@@ -305,14 +324,8 @@ export async function handleHookEvent(
         if (wantsRecall && project) {
           const startedAt = performance.now();
           const already = new Set(Array.isArray(cursor.recalledIds) ? cursor.recalledIds : []);
-          const newlyTouched = extractTouchedTopicsInEpoch(
-            tailJsonl,
-            Number.isInteger(cursor.lastCheckpoint) ? cursor.lastCheckpoint : -1,
-          );
-          const touchedTopics = new Set([
-            ...(Array.isArray(cursor.touchedTopics) ? cursor.touchedTopics : []),
-            ...newlyTouched,
-          ]);
+          const mergedTouched = mergeTouchedTopics(cursor, scanJsonl, project, paths);
+          const touchedTopics = new Set(mergedTouched);
           const candidates = loadRecallCandidates(getProjectPaths(paths, project.key).topicsDir);
           const result = selectRelevantSections(latestUser.content, candidates, recallCfg, already, touchedTopics);
           const block = buildRecallBlock(project, result.selected, recallCfg);
@@ -321,7 +334,7 @@ export async function handleHookEvent(
           cursor = {
             ...cursor,
             recalledIds: [...already, ...selectedIds].slice(-200),
-            touchedTopics: [...touchedTopics].slice(-100),
+            touchedTopics: mergedTouched,
           };
           if (candidates.length > 0) {
             await logger.info("recall", {
@@ -396,6 +409,7 @@ export async function handleHookEvent(
 
     const jsonl = readTranscriptSync(input.transcriptPath);
     const prevLastStep = Number(cursor.lastStep ?? -1);
+    const touchedTopicsPatch = project ? { touchedTopics: mergeTouchedTopics(cursor, jsonl, project, paths) } : {};
     const includeTools = config.extractToolActivity !== false;
     let {
       turns: newTurns,
@@ -495,6 +509,7 @@ export async function handleHookEvent(
           cursorFile,
           {
             ...cursor,
+            ...touchedTopicsPatch,
             projectKey: project.key,
             scope: "project",
             lastStep,
@@ -609,6 +624,7 @@ export async function handleHookEvent(
         cursorFile,
         {
           ...cursor,
+          ...touchedTopicsPatch,
           projectKey: projectKeyForLog,
           scope: userOnly ? "user" : "project",
           lastStep,
@@ -641,6 +657,7 @@ export async function handleHookEvent(
         cursorFile,
         {
           ...cursor,
+          ...touchedTopicsPatch,
           projectKey: projectKeyForLog,
           scope: userOnly ? "user" : "project",
           lastStep,
@@ -694,6 +711,7 @@ export async function handleHookEvent(
       cursorFile,
       {
         ...cursor,
+        ...touchedTopicsPatch,
         projectKey: projectKeyForLog,
         scope: userOnly ? "user" : "project",
         lastStep,

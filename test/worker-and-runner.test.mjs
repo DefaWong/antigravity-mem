@@ -1014,3 +1014,78 @@ test("runAutoDreamForProject enforces anti-wipeout guard and keeps global USER.m
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("processStopJob preserves hook-owned touchedTopics resets when PreInvocation compacts concurrently", async () => {
+  const root = mkdtempSync(join(tmpdir(), "agy-auto-mem-touched-race-"));
+  try {
+    const dataDir = join(root, "data");
+    const repoDir = join(root, "repo");
+    mkdirSync(join(repoDir, ".git"), { recursive: true });
+    const env = { ANTIGRAVITY_MEM_DATA_DIR: dataDir };
+    const { config, paths } = loadConfig(env);
+    const project = resolveProject(repoDir);
+    const proj = getProjectPaths(paths, project.key);
+    mkdirSync(proj.topicsDir, { recursive: true });
+    writeFileSync(
+      join(proj.topicsDir, "debugging.md"),
+      "## pnpm version mismatch\n\nGlobal pnpm 12 vs lockfile pnpm 9.\n",
+    );
+
+    const convId = "conv-touched-race";
+    const transcript = join(root, "transcript_full.jsonl");
+    const beforeCompact =
+      step(0, { source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\nRemember: use pnpm 9\n</USER_REQUEST>" }) +
+      step(1, { source: "MODEL", type: "PLANNER_RESPONSE", content: "Noted." });
+    writeFileSync(transcript, beforeCompact);
+
+    // Seed cursor with pre-compaction touchedTopics as if the agent had already read debugging.md earlier.
+    const cFile = cursorPathFor(paths, convId);
+    mkdirSync(paths.cursorsDir, { recursive: true });
+    writeFileSync(
+      cFile,
+      JSON.stringify({
+        conversationId: convId,
+        projectKey: project.key,
+        scope: "project",
+        lastStep: -1,
+        lastCheckpoint: null,
+        lastRecallStep: 0,
+        recalledIds: ["debugging.md#pnpm version mismatch"],
+        touchedTopics: ["debugging.md"],
+        pendingTurns: [],
+      }),
+    );
+
+    const res = await processStopJob(
+      { conversationId: convId, transcriptPath: transcript, cwd: repoDir },
+      {
+        config,
+        paths,
+        env,
+        runModel: async () => {
+          // While the worker's model call is in flight, AGY compacts the session and PreInvocation resets touchedTopics.
+          writeFileSync(
+            transcript,
+            beforeCompact +
+              step(10, { source: "SYSTEM", type: "CHECKPOINT", content: "compacted" }) +
+              step(11, { source: "USER_EXPLICIT", type: "USER_INPUT", content: "<USER_REQUEST>\nnext turn\n</USER_REQUEST>" }),
+          );
+          await handleHookEvent(
+            "pre-invocation",
+            { conversationId: convId, cwd: repoDir, invocationNum: 0, transcriptPath: transcript },
+            { env },
+          );
+          return { backend: "mock", output: JSON.stringify({ noop: true, reason: "nothing new" }) };
+        },
+      },
+    );
+
+    assert.equal(res.status, "completed");
+    const finalCursor = readJsonSync(cFile, {});
+    assert.equal(finalCursor.lastCheckpoint, 10);
+    assert.deepEqual(finalCursor.recalledIds, []);
+    assert.deepEqual(finalCursor.touchedTopics, [], "worker writeCursor must not clobber hook-reset touchedTopics");
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
+});

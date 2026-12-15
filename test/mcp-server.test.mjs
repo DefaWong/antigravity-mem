@@ -546,8 +546,9 @@ test("MCP memory_search matches unspaced Chinese queries, camelCase symbols, and
     await callTool("memory_write", {
       scope: "topic",
       topic: "upgrade-guide.md",
-      description: "本地软链安装与 MCP 常驻重启升级规范",
+      description: "本地软链安装与 MCP 常驻重启升级规范 AlphaUniqDescToken",
       content: [
+        "# StandaloneUniqueHeadingTitle",
         "## 本地软链生效边界",
         "- Hooks 每次启动新进程，修改后立即生效。",
         "",
@@ -581,6 +582,26 @@ test("MCP memory_search matches unspaced Chinese queries, camelCase symbols, and
     // 3. Short numeric token (`80`) still matches via exact substring boost
     const shortNum = await callTool("memory_search", { query: "port 80", cwd: repoDir });
     assert.ok(shortNum.hits.some((h) => h.topic === "cache-symbol.md"));
+
+    // 4. Section snippet stays strictly inside its own section (no bleeding into the next ## heading)
+    const sectionBound = await callTool("memory_search", { query: "本地软链生效边界", cwd: repoDir });
+    assert.ok(sectionBound.count >= 1);
+    assert.equal(sectionBound.hits[0].heading, "本地软链生效边界");
+    assert.match(sectionBound.hits[0].snippet, /## 本地软链生效边界/);
+    assert.doesNotMatch(sectionBound.hits[0].snippet, /升级重启步骤/);
+
+    // 5. Standalone `# H1` immediately followed by `##` remains searchable on its exact line
+    const h1Search = await callTool("memory_search", { query: "StandaloneUniqueHeadingTitle", cwd: repoDir });
+    assert.ok(h1Search.count >= 1);
+    assert.equal(h1Search.hits[0].heading, "StandaloneUniqueHeadingTitle");
+    assert.match(h1Search.hits[0].snippet, /# StandaloneUniqueHeadingTitle/);
+
+    // 6. Frontmatter description-only hit points to the `description:` line and does not drag in standalone H1
+    const descOnly = await callTool("memory_search", { query: "AlphaUniqDescToken", cwd: repoDir });
+    assert.ok(descOnly.count >= 1);
+    assert.equal(descOnly.hits[0].line, 2);
+    assert.match(descOnly.hits[0].snippet, /^description:/);
+    assert.ok(!descOnly.hits.some((h) => h.heading === "StandaloneUniqueHeadingTitle"));
   } finally {
     rmSync(root, { recursive: true, force: true });
   }

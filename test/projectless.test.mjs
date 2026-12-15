@@ -1,8 +1,10 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 
 import { getPaths, loadConfig } from "../src/config.mjs";
 import { handleHookEvent } from "../src/hook.mjs";
@@ -28,7 +30,7 @@ const step = (index, fields) => {
   return `${JSON.stringify({ step_index: index, status: "DONE", source: defaultSource, ...fields })}\n`;
 };
 
-test("resolveProject returns null when cwd and workspacePaths are absent (never falls back to process.cwd())", () => {
+test("resolveProject returns null when cwd and workspacePaths are absent (never falls back to process.cwd())", async () => {
   assert.equal(resolveProject(), null);
   assert.equal(resolveProject("", []), null);
   assert.equal(resolveProject("   ", ["", "  "]), null);
@@ -58,6 +60,70 @@ test("resolveProject returns null when cwd and workspacePaths are absent (never 
     const fromFallback = resolveProject(homedir(), [dir]);
     assert.ok(fromFallback);
     assert.equal(fromFallback.key, resolved.key);
+
+    // On macOS, uppercase/mixed-case aliases of non-project dirs still resolve as non-project.
+    if (process.platform === "darwin") {
+      assert.equal(resolveProject(homedir().toUpperCase()), null);
+      assert.equal(resolveProject(join(homedir(), ".gemini", "antigravity").toUpperCase()), null);
+    }
+
+    // excludePaths still completely ignores sessions even when cwd would otherwise downgrade to projectless.
+    const appDir = join(homedir(), ".gemini", "antigravity");
+    const scratchDir = join(appDir, "scratch");
+    assert.equal(resolveProject(scratchDir), null);
+    assert.equal(isExcludedWorkspace(null, [appDir], { cwd: scratchDir }), true);
+    assert.equal(isExcludedWorkspace(null, [appDir], { cwd: "" }), false);
+
+    // End-to-end hook check: SessionStart and Stop return {} when cwd is both non-project and in excludePaths.
+    const exDataDir = join(dir, "ex-data");
+    mkdirSync(exDataDir, { recursive: true });
+    writeFileSync(join(exDataDir, "USER.md"), "# User\n- DO_NOT_INJECT_EXCLUDED\n");
+    writeFileSync(join(exDataDir, "config.json"), JSON.stringify({ excludePaths: [appDir] }));
+    const exEnv = { ANTIGRAVITY_MEM_DATA_DIR: exDataDir };
+    const exStart = await handleHookEvent(
+      "session-start",
+      { conversationId: "ex-nonproj-1", cwd: scratchDir, workspacePaths: [] },
+      { env: exEnv },
+    );
+    assert.deepEqual(exStart, {}, "excluded non-project cwd must not inject USER.md");
+    const exWrite = await handleRpcMessage(
+      {
+        jsonrpc: "2.0",
+        id: 99,
+        method: "tools/call",
+        params: { name: "memory_write", arguments: { scope: "user", content: "- blocked", cwd: scratchDir } },
+      },
+      { env: exEnv },
+    );
+    assert.equal(exWrite.result.isError, true);
+    assert.match(exWrite.result.content[0].text, /excludePaths/);
+
+    // CLI status, inspect, and dream handle non-project directories (null project) cleanly without crashing.
+    const cliPath = join(dirname(fileURLToPath(import.meta.url)), "..", "src", "cli.mjs");
+    const cliDataDir = join(dir, "cli-data");
+    const cliEnv = {
+      PATH: process.env.PATH,
+      HOME: process.env.HOME,
+      ...(process.env.TMPDIR ? { TMPDIR: process.env.TMPDIR } : {}),
+      ANTIGRAVITY_MEM_DATA_DIR: cliDataDir,
+    };
+    const statusOut = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "status", "--cwd", homedir()], { env: cliEnv, encoding: "utf8" }),
+    );
+    assert.equal(statusOut.project, null);
+    assert.equal(statusOut.userLines, 0);
+
+    const inspectOut = execFileSync(process.execPath, [cliPath, "inspect", "--cwd", tmpdir()], {
+      env: cliEnv,
+      encoding: "utf8",
+    });
+    assert.match(inspectOut, /projectless directory/);
+
+    const dreamOut = JSON.parse(
+      execFileSync(process.execPath, [cliPath, "dream", "--cwd", homedir()], { env: cliEnv, encoding: "utf8" }),
+    );
+    assert.equal(dreamOut.status, "skipped");
+    assert.equal(dreamOut.reason, "no_project_workspace");
   } finally {
     rmSync(dir, { recursive: true, force: true });
   }

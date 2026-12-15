@@ -253,7 +253,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
   const proj = project ? getProjectPaths(paths, project.key) : null;
   const scopeKey = project?.key || USER_SCOPE_KEY;
   const projectKeyForLog = project ? project.key : null;
-  const excluded = project ? isExcludedWorkspace(project, config.excludePaths) : false;
+  const excluded = isExcludedWorkspace(project, config.excludePaths, { cwd: args?.cwd });
 
   if (name === "memory_status") {
     const snapshot = await readMemorySnapshot(paths, project);
@@ -419,7 +419,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
 
   if (name === "memory_write") {
     if (excluded) {
-      throw new Error(`Workspace is excluded from memory writes via excludePaths: ${project.cwd}`);
+      throw new Error(`Workspace is excluded from memory writes via excludePaths: ${project?.cwd || args?.cwd || ""}`);
     }
     const scope = String(args?.scope || "");
     if (scope === "project" || scope === "topic") {

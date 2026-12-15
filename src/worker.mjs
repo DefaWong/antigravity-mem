@@ -489,7 +489,12 @@ export async function processStopJob(
   const userOnly = !project;
   const scopeKey = project?.key || USER_SCOPE_KEY;
   const projectKeyForLog = project ? project.key : null;
-  if (isExcludedWorkspace(project, config.excludePaths)) {
+  if (
+    isExcludedWorkspace(project, config.excludePaths, {
+      cwd: payload?.cwd,
+      workspacePaths: payload?.workspacePaths,
+    })
+  ) {
     return { status: "skipped", reason: "excluded_workspace" };
   }
 
@@ -796,7 +801,12 @@ export async function processPendingBacklogJob(
   const userOnly = !project;
   const scopeKey = project?.key || USER_SCOPE_KEY;
   const projectKeyForLog = project ? project.key : null;
-  if (isExcludedWorkspace(project, config.excludePaths)) {
+  if (
+    isExcludedWorkspace(project, config.excludePaths, {
+      cwd: payload?.cwd,
+      workspacePaths: payload?.workspacePaths,
+    })
+  ) {
     return { status: "skipped", reason: "excluded_workspace" };
   }
 

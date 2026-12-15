@@ -19,10 +19,26 @@ function slugify(name) {
 }
 
 function safeRealpath(dir) {
+  const abs = resolve(dir);
+  const nativeReal = typeof realpathSync.native === "function" ? realpathSync.native : realpathSync;
   try {
-    return realpathSync(dir);
+    return nativeReal(abs);
   } catch {
-    return resolve(dir);
+    // Walk up to the nearest existing ancestor so symlinks (/tmp -> /private/tmp) and macOS case
+    // aliases (/USERS/ALICE -> /Users/alice) canonicalize even when the leaf does not exist yet.
+    let probe = abs;
+    const tail = [];
+    while (true) {
+      const parent = dirname(probe);
+      if (parent === probe) return abs;
+      tail.unshift(basename(probe));
+      probe = parent;
+      try {
+        return resolve(nativeReal(probe), ...tail);
+      } catch {
+        // Keep climbing toward an existing ancestor.
+      }
+    }
   }
 }
 
@@ -114,6 +130,11 @@ function isWithinOrEqual(dirNorm, parentNorm) {
   return Boolean(rel) && !/^\.\.(?:[\\/]|$)/.test(rel) && !isAbsolute(rel);
 }
 
+function normalizeForNonProjectCheck(p) {
+  const clean = safeRealpath(p).replace(/[\\/]+$/, "") || safeRealpath(p);
+  return process.platform === "win32" || process.platform === "darwin" ? clean.toLowerCase() : clean;
+}
+
 /**
  * Treat non-project locations (filesystem root, home directory root, system temp root,
  * and Antigravity's own `~/.gemini/antigravity*` / `~/.gemini/scratch` app directories)
@@ -127,18 +148,18 @@ export function isNonProjectDir(dir, { homeDir = homedir(), tempDir = tmpdir(), 
   const abs = safeRealpath(raw);
   if (dirname(abs) === abs) return true;
 
-  const norm = normalizeForPrefix(abs);
+  const norm = normalizeForNonProjectCheck(abs);
   const exactDeny = new Set();
   for (const p of [homeDir, tempDir, process.platform !== "win32" ? "/tmp" : "", env?.TMPDIR, env?.TEMP, env?.TMP]) {
     const cleaned = String(p || "").trim();
-    if (cleaned) exactDeny.add(normalizeForPrefix(cleaned));
+    if (cleaned) exactDeny.add(normalizeForNonProjectCheck(cleaned));
   }
   if (exactDeny.has(norm)) return true;
 
   if (homeDir) {
     const geminiDir = join(homeDir, ".gemini");
     for (const sub of ["antigravity", "antigravity-ide", "antigravity-cli", "scratch"]) {
-      if (isWithinOrEqual(norm, normalizeForPrefix(join(geminiDir, sub)))) {
+      if (isWithinOrEqual(norm, normalizeForNonProjectCheck(join(geminiDir, sub)))) {
         return true;
       }
     }
@@ -254,24 +275,35 @@ export function resolveProject(cwd, workspacePaths = [], { projectsDir = "" } = 
 }
 
 function normalizeForPrefix(p) {
-  return normalizePathCase(safeRealpath(p).replace(/[\\/]+$/, ""));
+  const clean = safeRealpath(p).replace(/[\\/]+$/, "") || safeRealpath(p);
+  return normalizePathCase(clean);
 }
 
 /**
- * Check whether a project falls under any configured `excludePaths` prefix.
+ * Check whether a project (or raw workspace paths before projectless downgrade) falls under
+ * any configured `excludePaths` prefix.
  */
-export function isExcludedWorkspace(project, excludePaths = []) {
-  if (!project || !Array.isArray(excludePaths) || excludePaths.length === 0) return false;
-  const targets = [project?.cwd, project?.repoRoot, project?.sharedRoot].filter(Boolean).map(normalizeForPrefix);
+export function isExcludedWorkspace(project, excludePaths = [], rawContext = null) {
+  if (!Array.isArray(excludePaths) || excludePaths.length === 0) return false;
+  const rawList = [];
+  if (project) {
+    rawList.push(project.cwd, project.repoRoot, project.sharedRoot);
+  }
+  if (Array.isArray(rawContext)) {
+    rawList.push(...rawContext);
+  } else if (rawContext && typeof rawContext === "object") {
+    if (rawContext.cwd) rawList.push(rawContext.cwd);
+    if (Array.isArray(rawContext.workspacePaths)) rawList.push(...rawContext.workspacePaths);
+  }
+  const targets = rawList
+    .filter((p) => typeof p === "string" && p.trim())
+    .map(normalizeForNonProjectCheck);
+  if (targets.length === 0) return false;
   return excludePaths.some((prefix) => {
     const raw = String(prefix || "").trim();
     if (!raw) return false;
-    const clean = normalizeForPrefix(raw);
+    const clean = normalizeForNonProjectCheck(raw);
     if (!clean) return false;
-    return targets.some((t) => {
-      if (t === clean) return true;
-      const rel = relative(clean, t);
-      return Boolean(rel) && !/^\.\.(?:[\\/]|$)/.test(rel) && !isAbsolute(rel);
-    });
+    return targets.some((t) => isWithinOrEqual(t, clean));
   });
 }

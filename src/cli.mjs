@@ -6,7 +6,7 @@ import { dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { loadConfig } from "./config.mjs";
-import { resolveProject } from "./project.mjs";
+import { USER_SCOPE_KEY, resolveProject } from "./project.mjs";
 import { isConversationApiAvailable } from "./runner/conversation-api.mjs";
 import { resolveExtractionDiagnostics } from "./runner/index.mjs";
 import { normalizePathCase } from "./runtime.mjs";
@@ -119,8 +119,9 @@ function cmdUninstall() {
 async function cmdStatus(flags) {
   const { config, paths } = loadConfig();
   const project = resolveProject(flags.cwd || process.cwd(), [], { projectsDir: paths.projectsDir });
+  const scopeKey = project?.key || USER_SCOPE_KEY;
   const snapshot = await readMemorySnapshot(paths, project);
-  const pendingBatches = listPendingBatchesSync(paths, project.key);
+  const pendingBatches = listPendingBatchesSync(paths, scopeKey);
   const pendingTurnsCount = pendingBatches.reduce((sum, b) => sum + (b.turns?.length || 0), 0);
   const linkInfo = inspectPluginLink();
   const diag = resolveExtractionDiagnostics(config, paths);
@@ -156,6 +157,7 @@ async function cmdStatus(flags) {
     );
   }
 
+  const userLines = snapshot.userMd ? snapshot.userMd.split("\n").length : 0;
   const summary = {
     plugin: {
       installed: linkInfo.installed,
@@ -186,23 +188,27 @@ async function cmdStatus(flags) {
       dreamModel: config.dreamModel,
       notifyBackgroundSaves: config.notifyBackgroundSaves === true,
     },
-    project: {
-      key: project.key,
-      name: project.name,
-      repoRoot: project.repoRoot,
-      gitOrigin: project.gitOrigin || null,
-      memoryFile: snapshot.proj.memoryFile,
-      memoryLines: snapshot.memoryMd ? snapshot.memoryMd.split("\n").length : 0,
-      userLines: snapshot.userMd ? snapshot.userMd.split("\n").length : 0,
-      topics: Object.keys(snapshot.topics),
-      sessionsSinceDream: snapshot.meta.sessionsSinceDream || 0,
-      dreamThreshold: `${config.dreamMinSessions} sessions & ${config.dreamMinHours}h`,
-      pendingBatchesCount: pendingBatches.length,
-      pendingTurnsCount,
-      lastExtractAt: snapshot.meta.lastExtractAt ? new Date(snapshot.meta.lastExtractAt).toISOString() : null,
-      lastMcpWriteAt: snapshot.meta.lastMcpWriteAt ? new Date(snapshot.meta.lastMcpWriteAt).toISOString() : null,
-      lastDreamAt: snapshot.meta.lastDreamAt ? new Date(snapshot.meta.lastDreamAt).toISOString() : null,
-    },
+    userLines,
+    ...(project ? {} : { userPendingBatchesCount: pendingBatches.length, userPendingTurnsCount: pendingTurnsCount }),
+    project: project
+      ? {
+          key: project.key,
+          name: project.name,
+          repoRoot: project.repoRoot,
+          gitOrigin: project.gitOrigin || null,
+          memoryFile: snapshot.proj.memoryFile,
+          memoryLines: snapshot.memoryMd ? snapshot.memoryMd.split("\n").length : 0,
+          userLines,
+          topics: Object.keys(snapshot.topics),
+          sessionsSinceDream: snapshot.meta.sessionsSinceDream || 0,
+          dreamThreshold: `${config.dreamMinSessions} sessions & ${config.dreamMinHours}h`,
+          pendingBatchesCount: pendingBatches.length,
+          pendingTurnsCount,
+          lastExtractAt: snapshot.meta.lastExtractAt ? new Date(snapshot.meta.lastExtractAt).toISOString() : null,
+          lastMcpWriteAt: snapshot.meta.lastMcpWriteAt ? new Date(snapshot.meta.lastMcpWriteAt).toISOString() : null,
+          lastDreamAt: snapshot.meta.lastDreamAt ? new Date(snapshot.meta.lastDreamAt).toISOString() : null,
+        }
+      : null,
   };
 
   console.log(JSON.stringify(summary, null, 2));
@@ -215,6 +221,10 @@ async function cmdInspect(flags) {
 
   console.log(`=== User Memory (${resolveUserFileForReadSync(paths) || paths.userFile}) ===`);
   console.log(snapshot.userMd.trim() || "(empty)");
+  if (!project) {
+    console.log("\n=== Project Memory ===\n(none — projectless directory)");
+    return;
+  }
   console.log(`\n=== Project Memory: ${project.key} (${snapshot.proj.memoryFile}) ===`);
   console.log(snapshot.memoryMd.trim() || "(empty)");
   console.log(`\n=== Topic Files (${snapshot.proj.topicsDir}) ===`);
@@ -232,6 +242,10 @@ async function cmdInspect(flags) {
 async function cmdDream(flags) {
   const { config, paths } = loadConfig();
   const project = resolveProject(flags.cwd || process.cwd(), [], { projectsDir: paths.projectsDir });
+  if (!project) {
+    console.log(JSON.stringify({ status: "skipped", reason: "no_project_workspace" }, null, 2));
+    return;
+  }
   if (!isConversationApiAvailable(process.env) && isSidecarAvailable(paths)) {
     const jobFile = enqueueSidecarJob(paths, {
       mode: "dream",

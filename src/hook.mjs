@@ -129,7 +129,7 @@ export async function handleHookEvent(
   const userOnly = !project;
   const scopeKey = project?.key || USER_SCOPE_KEY;
   const projectKeyForLog = project ? project.key : null;
-  if (isExcludedWorkspace(project, config.excludePaths)) {
+  if (isExcludedWorkspace(project, config.excludePaths, { cwd: input?.cwd, workspacePaths: input?.workspacePaths })) {
     return {};
   }
 

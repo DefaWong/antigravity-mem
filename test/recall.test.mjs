@@ -597,3 +597,185 @@ test("touchedTopics scopes by project path, normalizes topic args, and survives 
     rmSync(root, { recursive: true, force: true });
   }
 });
+
+test("recall prevents suppressed-topic fallback noise, acronym shard collisions, and CJK bridge-bigram hijacking", () => {
+  // Acronym & model tokens must not fracture into meaningless shards, while dotted versions normalize cleanly.
+  for (const intact of ["PoE", "PPPoE", "IPv6", "PCIe", "iOS", "mDNS", "M1X", "24V3A"]) {
+    assert.deepEqual(splitCamelCase(intact), [intact], `${intact} should not split`);
+  }
+  const poeTokens = tokenize("PoE PPPoE IPv6 PCIe v3.2.14 2.5G");
+  assert.ok(poeTokens.includes("poe") && !poeTokens.includes("po"));
+  assert.ok(poeTokens.includes("pppoe") && !poeTokens.includes("pp"));
+  assert.ok(poeTokens.includes("ipv6") && !poeTokens.includes("pv6"));
+  assert.ok(poeTokens.includes("pcie") && !poeTokens.includes("pc") && !poeTokens.includes("ie"));
+  assert.ok(poeTokens.includes("v3.2.14") && poeTokens.includes("3.2.14") && !poeTokens.includes("v1"));
+  assert.ok(poeTokens.includes("2.5g") && !poeTokens.includes("5g"));
+
+  const dir = mkdtempSync(join(tmpdir(), "agm-recall-v061-"));
+  try {
+    writeFileSync(
+      join(dir, "queue-perf.md"),
+      [
+        "---",
+        "description: Queue flush saturation and reader pool contention root cause",
+        "---",
+        "",
+        "## Queue flush saturation",
+        "- Under heavy write load, the flush job shares one worker with the reader pool and causes latency spikes (延迟突增).",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "stats-bug.md"),
+      [
+        "---",
+        "description: Widget counter inflation and session stats bug",
+        "---",
+        "",
+        "## Counter inflation root cause",
+        "- Widget counter shows a jump (突增) after IPv6 counter reset on PPPoE sessions.",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "ipv6-notes.md"),
+      "## General network checklist\n\nVerify dual-stack IPv6 interface addresses and gateway health after boot.\n",
+    );
+    writeFileSync(
+      join(dir, "report-defaults.md"),
+      [
+        "---",
+        "description: Offline report compression defaults and fallback behavior",
+        "---",
+        "",
+        "## 1. 离线报表默认配置",
+        "- 默认开启压缩模式，仅影响导出文件体积。",
+      ].join("\n"),
+    );
+    // Add extra topics containing common project terms ("离线", "报表") so they have low corpus IDF.
+    for (let i = 1; i <= 5; i += 1) {
+      writeFileSync(
+        join(dir, `note-${i}.md`),
+        `## 节点 ${i} 离线与报表说明\n\n记录节点 ${i} 的离线流程以及标准报表校验与版本说明。\n`,
+      );
+    }
+
+    const candidates = loadRecallCandidates(dir);
+
+    // 1. Excluding the high-scoring active topic (`queue-perf.md`) must NOT fall back to low-scoring incidental noise (`stats-bug.md`).
+    const afterSuppress = selectRelevantSections(
+      "queue flush job shares one worker with the reader pool causing latency spikes 延迟突增",
+      candidates,
+      undefined,
+      new Set(),
+      new Set(["queue-perf.md"]),
+    ).selected;
+    assert.deepEqual(afterSuppress, [], "suppressed dominant topic must anchor relativeCutoff against low-scoring fallback");
+
+    // 2. Acronym shard isolation: asking about PoE or IPv6 MTU must not falsely match PPPoE or double-score IPv6+pv6.
+    assert.deepEqual(selectRelevantSections("这款交换机有 PoE 型号吗", candidates).selected, []);
+    assert.deepEqual(selectRelevantSections("IPv6 能不能单独配置 MTU 呢", candidates).selected, []);
+
+    // 3. CJK bridge-bigram capping: common project phrase "离线报表" alone must not hijack recall via rare bridge "线报".
+    assert.deepEqual(selectRelevantSections("这批离线报表要不要换个模板呢", candidates).selected, []);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("recall separates multi-section file metadata from section-own terms, scrubs attachment paths, and scales long-query floors", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agm-recall-meta-long-"));
+  try {
+    writeFileSync(
+      join(dir, "infra.md"),
+      [
+        "---",
+        "description: Test beds, edge-gw relay service, credentials, and Web API flashing helpers",
+        "---",
+        "",
+        "## 1. Web API flashing helper",
+        "- Upload firmware image via curl to 192.0.2.10 Web API endpoint.",
+        "",
+        "## 2. Lab credentials",
+        "- Credentials live in local keychain; never store plaintext passwords.",
+        "",
+        "## 3. Browser screenshot checks",
+        "- Run headless Chrome against 192.0.2.10 for UI verification.",
+        "",
+        "## 4. Upstream source repositories",
+        "- Upstream gateway repository mirror lives under ~/Projects/vendor/edge-gw.",
+        "",
+        "## 5. edge-gw relay test server",
+        "- Host `edge-gw` (198.51.100.20) runs `relay-svr` on port 9443 for integration tests.",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "bench-alpha.md"),
+      [
+        "---",
+        "description: AlphaDNS v3.2.14 benchmark results on lab host",
+        "---",
+        "",
+        "## Deployment and repro",
+        "- Extract `/Users/alice/Downloads/alphadns-v3.2.14-linux-amd64.tar.gz` and run bench on 192.0.2.20.",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "bench-beta.md"),
+      [
+        "---",
+        "description: BetaDNS v4.1.0 benchmark results on lab host",
+        "---",
+        "",
+        "## Deployment and repro",
+        "- Extract `/Users/alice/Downloads/betadns-v4.1.0-linux-amd64.tar.gz` and run bench on 192.0.2.21.",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "misc-ops.md"),
+      [
+        "## Routine checklist",
+        "- Verify staging queue retry count and socket flush metrics before cutting weekly snapshots.",
+      ].join("\n"),
+    );
+
+    const candidates = loadRecallCandidates(dir);
+
+    // 1. Multi-section file metadata must NOT let unrelated sibling sections outrank the matching section.
+    const edgePicked = selectRelevantSections("review firmware relay logic on edge-gw test server", candidates).selected;
+    assert.ok(edgePicked.length >= 1);
+    assert.equal(edgePicked[0].id, "infra.md#5. edge-gw relay test server");
+    assert.ok(!edgePicked.some((c) => c.id.includes("Web API flashing")));
+
+    // 2. Bare dotted version (`3.2.14`) matches `v3.2.14` cleanly.
+    const verPicked = selectRelevantSections("re-run alphadns 3.2.14 benchmark", candidates).selected;
+    assert.deepEqual(verPicked.map((c) => c.file), ["bench-alpha.md"]);
+
+    // 3. Local attachment path prefixes (`/Users/alice/Downloads/...-linux-amd64.tar.gz`) must not pull in unrelated topics via username/tar/gz.
+    const attachPicked = selectRelevantSections(
+      "organize binaries @[/Users/alice/Downloads/gamma-v2.0.0-linux-amd64.tar.gz]",
+      candidates,
+    ).selected;
+    assert.deepEqual(attachPicked, [], "username and archive path boilerplate should not match unrelated bench topics");
+
+    // 4. Long unrelated pasted spec with scattered generic body overlap must be rejected by the scaled long-query floor
+    //    (whereas a short focused query matching the same terms still recalls).
+    assert.deepEqual(
+      selectRelevantSections("staging queue retry count socket flush metrics", candidates).selected.map((c) => c.file),
+      ["misc-ops.md"],
+    );
+    const longUnrelated = [
+      "Implement a custom scheduler state machine for widget-engine 5.2.0 with two handlers:",
+      "First, track retry on socket when peer state fails, then adjust queue parameters during maintenance windows.",
+      "Second, rotate ephemeral channel tokens every thirty seconds while keeping metric histogram buckets aligned across worker shards,",
+      "emit structured tracing events on backoff transitions, verify monotonic clock wrap behavior in unit harnesses,",
+      "validate deterministic serialization ordering, enforce bounded memory allocation budgets for concurrent readers,",
+      "and keep backwards compatibility with legacy protobuf wire envelopes during rolling upgrades across production clusters.",
+    ].join(" ");
+    assert.deepEqual(
+      selectRelevantSections(longUnrelated, candidates).selected.filter((c) => c.file === "misc-ops.md"),
+      [],
+      "long unrelated query should not pull in scattered body-only overlap",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

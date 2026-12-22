@@ -31,7 +31,7 @@ export const DEFAULT_RECALL_CONFIG = {
   // Drop candidates scoring below this fraction of the best candidate
   relativeCutoff: 0.6,
   // Only this much of the request is scored (head + tail), so a pasted log cannot match everything by chance
-  maxQueryChars: 1500,
+  maxQueryChars: 1000,
   // Bytes read from the transcript tail to find the latest user request
   transcriptTailBytes: 524_288,
 };
@@ -47,20 +47,24 @@ const EN_STOPWORDS = new Set(
     "we our ours they them their he she his her us please pls thanks thank just also then than so too very " +
     "all any some each every there here about again more most other such only own same now new get got let " +
     "make made use used using want need like look see show tell help ok okay hi hello hey " +
-    "id app bug fix issue way case part still really actually"
+    "id app bug fix issue way case part still really actually " +
+    "com org net io www tar gz tgz zip users downloads desktop tmp usr var etc"
   ).split(/\s+/),
 );
 
 const CJK_STOP_BIGRAMS = new Set(
   (
     "这个 那个 一个 一下 一些 这些 那些 我们 你们 他们 它们 什么 怎么 怎样 怎么样 可以 是否 是不 不是 没有 " +
-    "就是 还是 如何 为什么 为何 现在 然后 需要 帮我 看看 看下 一点 如果 因为 所以 但是 而且 或者 进行 已经 " +
+    "就是 还是 如何 为什么 为何 现在 然后 需要 帮我 看看 看下 查下 一点 如果 因为 所以 但是 而且 或者 进行 已经 " +
     "之后 之前 时候 的话 一样 这样 那样 这里 那里 哪里 哪个 有没 好的 谢谢 麻烦 请问 继续 开始 下面 上面 " +
     "我的 你的 他的 的是 是的 了吗 了吧 一起 其他 以及 还有 只是 不要 不能 能否 能不 不会 会不 感觉 " +
     "问题 当前 用户 只能 结果 存在 修复 重新 中间 可能 正常 情况 目前 其实 应该 最近 比方 比如 地方 方式 " +
     "办法 处理 整理 确认 直接 确实 比较 支持 功能 效果 里面 方面 意思 意义 简单 复杂 原因 导致 出现 发现 " +
     "出来 过去 回去 回来 下来 起来 一直 一般 一定 不同 相同 相关 具体 实际 主要 基本 使用 采用 通过 基于 " +
-    "关于 对于 并且 虽然 不过 另外 同时 首先 最后 以后 以前 刚才 刚刚 昨天 今天 明天 这种 那种 两个 多个 几个"
+    "关于 对于 并且 虽然 不过 另外 同时 首先 最后 以后 以前 刚才 刚刚 昨天 今天 明天 这种 那种 两个 多个 几个 " +
+    "一次 一条 一份 一套 一共 一种 第一 下一 上次 下次 每次 这次 那次 任何 每个 各自 其余 同一 类似 无法 即可 " +
+    "都会 会导 会把 做一 做个 有用 没用 没法 顺便 顺手 大概 左右 很多 非常 特别 完全 彻底 稍微 整体 全部 所有 " +
+    "部分 原来 原本 本来 本身 自己 自身 别人 有人 似乎 好像 考虑 准备 提供 区别 对比 方案 分析 场景"
   ).split(/\s+/),
 );
 
@@ -69,12 +73,24 @@ const CJK_RUN = /[㐀-䶿一-鿿豈-﫿]+/g;
 // `过/把/被/给/让` are deliberately excluded: they form common technical words (过期, 过滤, 过程, 被动).
 const CJK_PARTICLE_SPLIT = /[的了着吗么呢吧啊呀哦哇嘛啦诶]/g;
 const LATIN_WORD = /[A-Za-z0-9]+(?:[._\-/][A-Za-z0-9]+)*/g;
+const DOTTED_VERSION = /^v(\d+(?:\.\d+)+)$/i;
+const DECIMAL_WITH_UNIT = /^\d+(?:\.\d+)+[a-z]*$/i;
 
-/** Split camelCase / PascalCase / acronym boundaries in linear O(n) time (`PluginEnablementCache` -> `Plugin`, `Enablement`, `Cache`). */
+/**
+ * Split camelCase / PascalCase / acronym+word boundaries in linear O(n) time
+ * (`PluginEnablementCache` -> `Plugin`, `Enablement`, `Cache`), while keeping
+ * short mixed-case acronyms and hardware/model tokens (`PoE`, `PPPoE`, `IPv6`,
+ * `PCIe`, `iOS`, `M1X`, `24V3A`) intact.
+ */
 export function splitCamelCase(token) {
-  return String(token || "")
-    .split(/(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])/)
+  const str = String(token || "");
+  if (!str) return [];
+  const parts = str
+    .split(/(?<=[a-z])(?=[A-Z])|(?<=[0-9])(?=[A-Z][a-z]{2,})|(?<=[A-Z])(?=[A-Z][a-z]{2,})/)
     .filter(Boolean);
+  if (parts.length <= 1) return parts;
+  if (parts.filter((p) => p.length >= 2).length < 2) return [str];
+  return parts;
 }
 
 function isIndexableLatinPart(part) {
@@ -105,23 +121,33 @@ export function tokenizeDetailed(text) {
   for (const match of raw.matchAll(LATIN_WORD)) {
     const rawWord = match[0];
     const word = rawWord.toLowerCase();
-    const rawParts = rawWord.split(/[._\-/]+/).filter(Boolean);
     const concept = `w:${word}`;
     const emitted = new Set();
-    const emit = (term) => {
+    const emit = (term, isFull = false) => {
       if (emitted.has(term)) return;
       emitted.add(term);
-      tokens.push({ term, concept });
+      tokens.push({ term, concept, isFull });
     };
-    if (rawParts.length > 1 && word.length >= 3) emit(word);
+    const verMatch = rawWord.match(DOTTED_VERSION);
+    if (verMatch) {
+      emit(word, true);
+      emit(verMatch[1].toLowerCase(), true);
+      continue;
+    }
+    if (DECIMAL_WITH_UNIT.test(rawWord)) {
+      if (word.length >= 3) emit(word, true);
+      continue;
+    }
+    const rawParts = rawWord.split(/[._\-/]+/).filter(Boolean);
+    if (rawParts.length > 1 && word.length >= 3) emit(word, true);
     for (const rawPart of rawParts) {
       const lowerPart = rawPart.toLowerCase();
-      if (isIndexableLatinPart(lowerPart)) emit(lowerPart);
+      if (isIndexableLatinPart(lowerPart)) emit(lowerPart, rawParts.length === 1 && lowerPart === word);
       const camelParts = splitCamelCase(rawPart);
       if (camelParts.length > 1) {
         for (const cp of camelParts) {
           const lowerCp = cp.toLowerCase();
-          if (isIndexableLatinPart(lowerCp)) emit(lowerCp);
+          if (isIndexableLatinPart(lowerCp)) emit(lowerCp, false);
         }
       }
     }
@@ -148,26 +174,53 @@ export function tokenize(text) {
 }
 
 /**
- * Analyze distinct matched concepts:
- * - Each Latin source word counts as 1 concept.
- * - Within a CJK run, a 1- or 2-bigram chain (a 2- or 3-char word like `客户端`) counts as 1 concept so a
- *   single generic Chinese word cannot trigger noise recall, whereas a longer consecutive match chain
- *   (>=3 bigrams, i.e. >=4 consecutive CJK chars like `最新版本` or `检查更新`) spans multiple words and
- *   counts as `Math.floor((chainLen + 1) / 2)` concepts.
+ * Analyze distinct matched concepts and compute concept-deduplicated score:
+ * - Each Latin source word counts as 1 concept and contributes only its single best-scoring
+ *   matched token (preventing compound/camelCase words from stacking 2x–4x scores).
+ * - Within a CJK run, overlapping consecutive bigrams are normalized to non-overlapping word
+ *   coverage `(L + 1) / (2 * L)`, and interior cross-word bridge bigrams (e.g. `线报` inside
+ *   `离线报表`) have their IDF capped by their flanking bigrams so common compound phrases
+ *   cannot hijack recall via artificially rare bridge bigrams.
  */
-function analyzeMatchedConcepts(queryTokens, matchedTerms, termWeights) {
-  const concepts = new Set();
+function aggregateMatchedConcepts(queryTokens, matchedByTerm) {
+  const latinBestByConcept = new Map();
   const cjkPositions = new Map();
   for (const tok of queryTokens) {
-    if (!matchedTerms.has(tok.term)) continue;
+    const info = matchedByTerm.get(tok.term);
+    if (!info) continue;
     if (tok.concept) {
-      concepts.add(tok.concept);
+      // Reward exact full compound identifiers (`edge-gw`, `box-n200`, `remote_exec.py`) and gently
+      // discount partial sub-token hits when only a fragment of a compound query word matched.
+      const matchMult = tok.isFull ? (isSpecificToken(tok.term) ? 1.15 : 1.0) : 0.75;
+      const effScore = info.rawScore * matchMult;
+      const prev = latinBestByConcept.get(tok.concept);
+      if (!prev || effScore > prev.effScore) {
+        latinBestByConcept.set(tok.concept, { term: tok.term, ...info, effScore });
+      }
     } else {
       if (!cjkPositions.has(tok.run)) cjkPositions.set(tok.run, new Map());
       cjkPositions.get(tok.run).set(tok.pos, tok.term);
     }
   }
-  let count = concepts.size;
+
+  // Deduplicate chosen Latin terms across concepts, keeping the highest effective score per matched term
+  // (e.g. if a query mentions both `edge-gw` and `gw` and only `gw` exists in the doc, count `gw` once at full weight).
+  const bestLatinByTerm = new Map();
+  for (const best of latinBestByConcept.values()) {
+    const prev = bestLatinByTerm.get(best.term);
+    if (!prev || best.effScore > prev.effScore) {
+      bestLatinByTerm.set(best.term, best);
+    }
+  }
+
+  let score = 0;
+  let titleHits = 0;
+  for (const best of bestLatinByTerm.values()) {
+    score += best.effScore;
+    if (best.isTitleHit) titleHits += 1;
+  }
+
+  let count = bestLatinByTerm.size;
   let hasSpecificCjkPhrase = false;
   const seenCjkBigrams = new Set();
   for (const posMap of cjkPositions.values()) {
@@ -176,32 +229,67 @@ function analyzeMatchedConcepts(queryTokens, matchedTerms, termWeights) {
     for (let i = 0; i <= sorted.length; i += 1) {
       const isBreak = i === sorted.length || (i > 0 && sorted[i] !== sorted[i - 1] + 1);
       if (isBreak && i > chainStart) {
+        const chainTerms = [];
+        for (let k = chainStart; k < i; k += 1) {
+          chainTerms.push(posMap.get(sorted[k]));
+        }
+        const L = chainTerms.length;
         const uniqueAll = new Set();
         const uniqueNew = new Set();
-        let wSum = 0;
-        for (let k = chainStart; k < i; k += 1) {
-          const term = posMap.get(sorted[k]);
+        let effWSum = 0;
+        let chainRawScore = 0;
+        let chainNewCount = 0;
+        let chainTitleHit = false;
+
+        for (let idx = 0; idx < L; idx += 1) {
+          const term = chainTerms[idx];
+          const info = matchedByTerm.get(term);
+          let effW = info.weight;
+          // Cap interior cross-word bridge bigrams by the mean IDF of their flanking bigrams.
+          if (idx > 0 && idx < L - 1) {
+            const leftW = matchedByTerm.get(chainTerms[idx - 1]).weight;
+            const rightW = matchedByTerm.get(chainTerms[idx + 1]).weight;
+            effW = Math.min(effW, (leftW + rightW) / 2);
+          }
           if (!uniqueAll.has(term)) {
             uniqueAll.add(term);
-            wSum += termWeights.get(term) || 0;
+            effWSum += effW;
           }
           if (!seenCjkBigrams.has(term)) {
             uniqueNew.add(term);
             seenCjkBigrams.add(term);
+            const ratio = info.weight > 0 ? effW / info.weight : 1;
+            chainRawScore += info.rawScore * ratio;
+            chainNewCount += 1;
+            if (info.isTitleHit) chainTitleHit = true;
           }
         }
-        // Repeated identical bigrams (within one run or echoed across the prompt) must not inflate concept count.
         if (uniqueNew.size > 0) {
-          count += Math.floor((uniqueNew.size + 1) / 2);
+          const addedConcepts = Math.floor((uniqueNew.size + 1) / 2);
+          count += addedConcepts;
+          // Scale overlapping bigram sum down to non-overlapping word coverage: (k + 1) / (2 * k).
+          const overlapScale = (chainNewCount + 1) / (2 * chainNewCount);
+          score += chainRawScore * overlapScale;
+          if (chainTitleHit) titleHits += addedConcepts;
         }
-        if (uniqueAll.size >= 3 && wSum / uniqueAll.size >= 0.65) {
+        if (uniqueAll.size >= 3 && effWSum / uniqueAll.size >= 0.65) {
           hasSpecificCjkPhrase = true;
         }
         chainStart = i;
       }
     }
   }
-  return { concepts: count, hasSpecificCjkPhrase };
+  return { score, concepts: count, titleHits, hasSpecificCjkPhrase };
+}
+
+function countQueryConcepts(queryTokens) {
+  const dummyMatched = new Map();
+  for (const tok of queryTokens) {
+    if (!dummyMatched.has(tok.term)) {
+      dummyMatched.set(tok.term, { weight: 1, rawScore: 1, isTitleHit: false });
+    }
+  }
+  return aggregateMatchedConcepts(queryTokens, dummyMatched).concepts;
 }
 
 /**
@@ -318,21 +406,24 @@ export function loadRecallCandidates(topicsDir, { now = Date.now() } = {}) {
     const stem = file.replace(/\.md$/, "");
     const { meta, body } = parseTopicFile(content);
     const description = String(meta.description || "");
+    const fileMetaTokens = tokenize(`${stem.replace(/[-_]/g, " ")} ${description}`);
+    const fileMetaTerms = new Set(fileMetaTokens);
     for (const section of splitSections(body, stem)) {
       if (section.body.length < 20) continue;
       const id = `${file}#${section.heading}`;
-      // File stem, the topic's one-line description, and headings are weighted by repetition so title hits
-      // outrank incidental body hits.
-      const titleText = `${stem.replace(/[-_]/g, " ")} ${description} ${section.heading}`;
-      const titleTokens = tokenize(titleText);
-      const titleTerms = new Set(titleTokens);
-      const terms = [...titleTokens, ...titleTokens, ...tokenize(section.body)];
+      // Keep file-level metadata (stem + description) separate from section-own terms so
+      // multi-section files do not dilute IDF or let unrelated sections outrank the matching section.
+      const headingTokens = tokenize(section.heading);
+      const headingTerms = new Set(headingTokens);
+      const terms = [...headingTokens, ...headingTokens, ...tokenize(section.body)];
       candidates.push({
         id,
         file,
         heading: section.heading,
         body: section.body,
-        titleTerms,
+        headingTerms,
+        fileMetaTerms,
+        titleTerms: new Set([...headingTerms, ...fileMetaTerms]),
         terms,
         mtimeMs,
         ageDays: mtimeMs > 0 ? Math.max(0, Math.floor((now - mtimeMs) / 86_400_000)) : 0,
@@ -351,49 +442,116 @@ export function loadRecallCandidates(topicsDir, { now = Date.now() } = {}) {
 export function scoreSections(query, candidates) {
   const queryTokens = tokenizeDetailed(query);
   const queryTerms = [...new Set(queryTokens.map((t) => t.term))];
-  if (queryTerms.length === 0 || candidates.length === 0) return { queryTerms, ranked: [] };
+  if (queryTerms.length === 0 || candidates.length === 0) {
+    return { queryTerms, queryConceptCount: 0, ranked: [] };
+  }
+  const queryConceptCount = countQueryConcepts(queryTokens);
 
   const N = candidates.length;
   const df = new Map();
   let totalLen = 0;
+  const fileSectionCounts = new Map();
+  const fileOwnTerms = new Map();
+  const fileMetaByFile = new Map();
+
   const tfMaps = candidates.map((c) => {
     const tf = new Map();
     for (const t of c.terms) tf.set(t, (tf.get(t) || 0) + 1);
     for (const t of tf.keys()) df.set(t, (df.get(t) || 0) + 1);
     totalLen += c.terms.length;
+
+    const fk = c.file || c.id;
+    fileSectionCounts.set(fk, (fileSectionCounts.get(fk) || 0) + 1);
+    if (!fileOwnTerms.has(fk)) fileOwnTerms.set(fk, new Set());
+    const ownSet = fileOwnTerms.get(fk);
+    for (const t of tf.keys()) ownSet.add(t);
+    if (c.fileMetaTerms?.size && !fileMetaByFile.has(fk)) {
+      fileMetaByFile.set(fk, c.fileMetaTerms);
+    }
     return tf;
   });
+
+  // Terms that only appear in a file's frontmatter description/stem (and in none of its sections)
+  // count once per file toward DF rather than once per section.
+  for (const [fk, metaSet] of fileMetaByFile.entries()) {
+    const ownSet = fileOwnTerms.get(fk);
+    for (const t of metaSet) {
+      if (!ownSet?.has(t)) df.set(t, (df.get(t) || 0) + 1);
+    }
+  }
+
   const avgLen = totalLen / N || 1;
   const idfDenom = Math.log(1 + N);
 
   const ranked = [];
   candidates.forEach((c, i) => {
     const tf = tfMaps[i];
+    const fk = c.file || c.id;
+    const sectionCount = fileSectionCounts.get(fk) || 1;
+    const ownSet = fileOwnTerms.get(fk);
     const lenNorm = 1 - B + (B * c.terms.length) / avgLen;
-    let score = 0;
     const matched = [];
-    let titleHits = 0;
+    const matchedByTerm = new Map();
+
     for (const t of queryTerms) {
-      const f = tf.get(t);
-      if (!f) continue;
-      const w = idfDenom > 0 ? Math.log(1 + N / df.get(t)) / idfDenom : 1;
-      const sat = f / (f + K1 * lenNorm);
-      score += w * (0.5 + sat);
-      matched.push({ term: t, weight: w });
-      if (c.titleTerms?.has(t)) titleHits += 1;
+      const f = tf.get(t) || 0;
+      const inMeta = Boolean(c.fileMetaTerms?.has(t));
+      if (f > 0) {
+        const docFreq = df.get(t) || 1;
+        const w = idfDenom > 0 ? Math.log(1 + N / docFreq) / idfDenom : 1;
+        const sat = f / (f + K1 * lenNorm);
+        const inHeading = c.headingTerms instanceof Set ? c.headingTerms.has(t) : Boolean(c.titleTerms?.has(t));
+        const fieldMult = inHeading ? 1.18 : inMeta ? 1.16 : 1.0;
+        const rawScore = w * (0.5 + sat) * fieldMult;
+        const isTitleHit = inHeading || (sectionCount === 1 && inMeta);
+        matched.push({ term: t, weight: w });
+        matchedByTerm.set(t, { weight: w, rawScore, isTitleHit });
+      } else if (inMeta) {
+        // Multi-section files only inherit a file-level metadata term when NO sibling section owns it directly.
+        if (sectionCount === 1) {
+          const docFreq = df.get(t) || 1;
+          const w = idfDenom > 0 ? Math.log(1 + N / docFreq) / idfDenom : 1;
+          const sat = 1 / (1 + K1 * lenNorm);
+          const rawScore = w * (0.5 + sat) * 1.16;
+          matched.push({ term: t, weight: w });
+          matchedByTerm.set(t, { weight: w, rawScore, isTitleHit: true });
+        } else if (!ownSet?.has(t)) {
+          const docFreq = df.get(t) || 1;
+          const w = idfDenom > 0 ? Math.log(1 + N / docFreq) / idfDenom : 1;
+          const rawScore = w * 0.85;
+          matched.push({ term: t, weight: w });
+          matchedByTerm.set(t, { weight: w, rawScore, isTitleHit: true });
+        }
+      }
     }
+
     if (matched.length > 0) {
-      const termWeights = new Map(matched.map((m) => [m.term, m.weight]));
-      const { concepts, hasSpecificCjkPhrase } = analyzeMatchedConcepts(
-        queryTokens,
-        new Set(matched.map((m) => m.term)),
-        termWeights,
-      );
-      ranked.push({ ...c, score, matched, concepts, hasSpecificCjkPhrase, titleHits });
+      const { score, concepts, titleHits, hasSpecificCjkPhrase } = aggregateMatchedConcepts(queryTokens, matchedByTerm);
+      if (score > 0) {
+        ranked.push({ ...c, score, matched, concepts, hasSpecificCjkPhrase, titleHits });
+      }
     }
   });
   ranked.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
-  return { queryTerms, ranked };
+  return { queryTerms, queryConceptCount, ranked };
+}
+
+/**
+ * Strip local home-directory prefixes and Antigravity `@[...]` attachment wrappers from recall queries
+ * so boilerplate paths/usernames never match unrelated topics.
+ */
+function cleanRecallQuery(query) {
+  let text = String(query || "");
+  // Unwrap @[conversation:"Title"] to just its inner title.
+  text = text.replace(/@\[conversation:\s*"([^"]*)"\]/g, " $1 ");
+  // Replace filesystem path mentions like @[/Users/alice/Downloads/app.tar.gz] with just the basename.
+  text = text.replace(/@\[((?:\/|[A-Za-z]:\\|~\/)[^\]]+)\]/g, (_, inner) => {
+    const parts = String(inner).trim().split(/[/\\]+/).filter(Boolean);
+    return parts.length > 0 ? ` ${parts[parts.length - 1]} ` : " ";
+  });
+  // Scrub bare local user home prefixes outside @[...] as well.
+  text = text.replace(/(?:\/Users\/|\/home\/|[A-Za-z]:\\Users\\)[^/\s\\\]"']+[/\\]/g, " ");
+  return text;
 }
 
 /** Keep the start and end of a long request: that is where the ask is; the middle is usually pasted material. */
@@ -405,15 +563,24 @@ function boundQuery(query, maxChars) {
   return `${text.slice(0, head)}\n${text.slice(-(max - head))}`;
 }
 
-function passesFloor(candidate, cfg) {
-  // Require a slightly higher score when none of the matched terms appear in the topic stem/description/heading.
-  const hasTitleInfo = candidate.titleTerms instanceof Set;
-  const floor = !hasTitleInfo || candidate.titleHits > 0 ? cfg.minScore : cfg.minScore * 1.25;
-  if (candidate.concepts >= cfg.minMatchedTerms) return candidate.score >= floor;
+function passesFloor(candidate, cfg, queryConceptCount = 0) {
+  const longScale = queryConceptCount <= 18 ? 1 : Math.pow(queryConceptCount / 18, 0.6);
+  const scaledMinScore = cfg.minScore * longScale;
+  // Require a steeper score when none of the matched terms appear in the section heading/title,
+  // especially on long queries where incidental body overlap accumulates rapidly.
+  const hasTitleInfo = candidate.headingTerms instanceof Set || candidate.titleTerms instanceof Set;
+  const bodyOnlyMult = 1.35 + Math.max(0, longScale - 1) * 0.35;
+  const floor = !hasTitleInfo || candidate.titleHits > 0 ? scaledMinScore : scaledMinScore * bodyOnlyMult;
+  const minConcepts =
+    queryConceptCount <= 22
+      ? cfg.minMatchedTerms
+      : Math.max(cfg.minMatchedTerms, Math.round(cfg.minMatchedTerms * Math.sqrt(queryConceptCount / 22)));
+
+  if (candidate.concepts >= minConcepts) return candidate.score >= floor;
   if (candidate.hasSpecificCjkPhrase && candidate.score >= floor) return true;
   // A lone matched term must be a specific identifier that is rare in the corpus (e.g. `box01`, `remote_exec.py`).
   const specific = candidate.matched.some((m) => m.weight >= 0.75 && isSpecificToken(m.term));
-  return specific && candidate.score >= cfg.minScore * 0.75;
+  return specific && candidate.score >= cfg.minScore * 0.75 * Math.min(longScale, 1.35);
 }
 
 /**
@@ -428,12 +595,18 @@ export function selectRelevantSections(
   excludeFiles = new Set(),
 ) {
   const merged = { ...DEFAULT_RECALL_CONFIG, ...(cfg || {}) };
-  const { queryTerms, ranked } = scoreSections(boundQuery(query, merged.maxQueryChars), candidates);
-  const eligible = ranked.filter((c) => !excludeIds.has(c.id) && !excludeFiles.has(c.file) && passesFloor(c, merged));
+  const cleaned = cleanRecallQuery(boundQuery(query, merged.maxQueryChars));
+  const { queryTerms, queryConceptCount, ranked } = scoreSections(cleaned, candidates);
+  const bestPassing = ranked.find((c) => passesFloor(c, merged, queryConceptCount));
+  const eligible = ranked.filter(
+    (c) => !excludeIds.has(c.id) && !excludeFiles.has(c.file) && passesFloor(c, merged, queryConceptCount),
+  );
   if (eligible.length === 0) {
     return { queryTermCount: queryTerms.length, hitCount: ranked.length, topScore: ranked[0]?.score || 0, selected: [] };
   }
-  const best = eligible[0].score;
+  // Anchor relativeCutoff on the globally best passing match (even if already recalled or suppressed in
+  // this epoch) so excluding the active main topic does not fall back to low-scoring incidental noise.
+  const best = bestPassing ? Math.max(bestPassing.score, eligible[0].score) : eligible[0].score;
   const maxItems = Math.max(1, Number(merged.maxItems) || 3);
   const maxPerFile = Math.max(1, Number(merged.maxPerFile) || 2);
   const perFileCount = new Map();
@@ -652,6 +825,8 @@ export async function searchMemories(
     }
 
     const coveredLines = new Set();
+    const fileMetaTokens = isTopic ? tokenize(`${stem.replace(/[-_]/g, " ")} ${description}`) : [];
+    const fileMetaTerms = new Set(fileMetaTokens);
     for (let sIdx = 0; sIdx < sections.length; sIdx += 1) {
       const section = sections[sIdx];
       const startIdx = Math.max(0, Math.min(fileLines.length - 1, bodyOffsetLines + (section.startLine || 1) - 1));
@@ -660,11 +835,9 @@ export async function searchMemories(
         Math.min(fileLines.length, bodyOffsetLines + (section.endLine || section.startLine || 1)),
       );
       for (let li = startIdx; li < endIdx; li += 1) coveredLines.add(li);
-      const titleText = isTopic
-        ? `${stem.replace(/[-_]/g, " ")} ${description} ${section.heading}`
-        : section.heading;
-      const titleTokens = tokenize(titleText);
-      const terms = [...titleTokens, ...titleTokens, ...tokenize(section.body)];
+      const headingTokens = tokenize(section.heading);
+      const headingTerms = new Set(headingTokens);
+      const terms = [...headingTokens, ...headingTokens, ...tokenize(section.body)];
       candidates.push({
         id: `${target.label}#${sIdx}:${section.heading}`,
         file: target.label,
@@ -672,7 +845,9 @@ export async function searchMemories(
         heading: section.heading,
         description,
         body: section.body,
-        titleTerms: new Set(titleTokens),
+        headingTerms,
+        fileMetaTerms,
+        titleTerms: new Set([...headingTerms, ...fileMetaTerms]),
         terms,
         fileLines,
         startIdx,
@@ -685,7 +860,8 @@ export async function searchMemories(
     for (const h1 of collectStandaloneH1Headings(body)) {
       const lineIdx = bodyOffsetLines + h1.lineNum - 1;
       if (lineIdx < 0 || lineIdx >= fileLines.length || coveredLines.has(lineIdx)) continue;
-      const titleTokens = tokenize(h1.title);
+      const headingTokens = tokenize(h1.title);
+      const headingTerms = new Set(headingTokens);
       candidates.push({
         id: `${target.label}#h1:${h1.lineNum}:${h1.title}`,
         file: target.label,
@@ -693,8 +869,10 @@ export async function searchMemories(
         heading: h1.title,
         description: "",
         body: fileLines[lineIdx],
-        titleTerms: new Set(titleTokens),
-        terms: [...titleTokens, ...titleTokens],
+        headingTerms,
+        fileMetaTerms: new Set(),
+        titleTerms: headingTerms,
+        terms: [...headingTokens, ...headingTokens],
         fileLines,
         startIdx: lineIdx,
         endIdx: lineIdx + 1,
@@ -725,9 +903,20 @@ export async function searchMemories(
     }
   }
 
-  const ordered = [...scoredById.values()].sort(
-    (a, b) => b.score - a.score || a.target.label.localeCompare(b.target.label) || a.startIdx - b.startIdx,
-  );
+  const ordered = [...scoredById.values()]
+    .map((item) =>
+      // Auto-generated `## Topic Index` lines in MEMORY.md merely mirror topic descriptions;
+      // gently discount them so the actual topic files outrank their one-line index pointers.
+      item.target.scope === "project" && item.heading === "Topic Index"
+        ? { ...item, score: item.score * 0.6 }
+        : item,
+    )
+    .sort(
+      (a, b) =>
+        b.score - a.score ||
+        a.target.label.localeCompare(b.target.label) ||
+        a.startIdx - b.startIdx,
+    );
 
   const maxLimit = Math.max(1, Math.min(50, Number(limit) || 20));
   const perFileCap = Math.max(1, Number(maxPerFile) || 2);

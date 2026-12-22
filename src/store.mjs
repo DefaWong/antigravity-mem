@@ -1035,6 +1035,33 @@ export function formatTopicFile(meta, body) {
   return `---\n${entries.map(([k, v]) => `${k}: ${String(v).replace(/\s+/g, " ").trim()}`).join("\n")}\n---\n\n${text}`;
 }
 
+function normalizeHeadingTitle(text) {
+  return String(text || "").trim().replace(/\s+/g, " ").toLowerCase();
+}
+
+/**
+ * Avoid introducing a second top-level `# ...` H1 heading when appending to a non-empty Markdown document.
+ * Strips a leading H1 that repeats the existing/default document title, or demotes a distinct leading H1 to `##`.
+ */
+function normalizeAppendedHeading(existingBody, addition, genericTitles = []) {
+  const add = String(addition || "").trim();
+  const prev = String(existingBody || "").trim();
+  if (!add || !prev) return add;
+
+  const addH1 = add.match(/^#[ \t]+([^\r\n]+?)[ \t]*(?:\r?\n|$)/);
+  if (!addH1) return add;
+
+  const incomingTitle = normalizeHeadingTitle(addH1[1]);
+  const prevH1 = prev.match(/^#[ \t]+([^\r\n]+?)[ \t]*(?:\r?\n|$)/);
+  const redundantTitles = new Set(genericTitles.map(normalizeHeadingTitle).filter(Boolean));
+  if (prevH1) redundantTitles.add(normalizeHeadingTitle(prevH1[1]));
+
+  if (redundantTitles.has(incomingTitle)) {
+    return add.slice(addH1[0].length).replace(/^(?:[ \t]*\r?\n)+/, "").trim();
+  }
+  return `#${add}`;
+}
+
 /**
  * Compose the next content of a topic file. Each topic file is one self-describing memory:
  * a one-line `description` in frontmatter (used by the auto-generated Topic Index and by recall) plus its body.
@@ -1047,7 +1074,8 @@ export function composeTopicContent({ existing = "", content = "", mode = "write
   const meta = { ...(appending ? prev.meta : { ...prev.meta, ...next.meta }) };
   if (desc) meta.description = desc;
   else delete meta.description;
-  const body = appending ? `${prev.body.trimEnd()}\n\n${next.body.trim()}` : next.body;
+  const appendedBody = appending ? normalizeAppendedHeading(prev.body, next.body) : next.body;
+  const body = appending ? (appendedBody ? `${prev.body.trimEnd()}\n\n${appendedBody}` : prev.body) : next.body;
   return formatTopicFile(meta, redactSecrets(body));
 }
 
@@ -1122,13 +1150,35 @@ export async function rebuildTopicIndex(paths, project, { previousMemoryMd = "" 
   return true;
 }
 
+/** Append new facts to USER.md without duplicating its top-level H1 heading. */
+export function appendToUserBody(userMd, addition, { defaultHeading = true } = {}) {
+  const rawAdd = String(addition || "").trim();
+  if (!rawAdd) return String(userMd || "");
+  const existing = String(userMd || "").trimEnd();
+  const add = normalizeAppendedHeading(existing, rawAdd, ["User Memory", "User Preferences", "User"]);
+  if (!add) return String(userMd || "");
+  if (!existing) {
+    if (!defaultHeading || /^#[ \t]+/.test(add)) return `${add}\n`;
+    return `# User Memory\n\n${add}\n`;
+  }
+  return `${existing}\n\n${add}\n`;
+}
+
 /** Append new facts to MEMORY.md's body (above the Topic Index) without touching existing content. */
 export function appendToMemoryBody(memoryMd, addition, projectName = "", { heading = true } = {}) {
-  const add = String(addition || "").trim();
-  if (!add) return String(memoryMd || "");
+  const rawAdd = String(addition || "").trim();
+  if (!rawAdd) return String(memoryMd || "");
   const { before, indexLines, after } = splitTopicIndex(memoryMd);
   const hasIndex = /^##\s+Topic Index\s*$/im.test(String(memoryMd || ""));
-  let body = before.trimEnd() || `# ${projectName || "Project"} Project Memory`;
+  const existingBefore = before.trimEnd();
+  const defaultTitle = `${projectName || "Project"} Project Memory`;
+  const add = normalizeAppendedHeading(existingBefore, rawAdd, [defaultTitle, "Project Memory", "Memory"]);
+  if (!add) return String(memoryMd || "");
+  const index = hasIndex ? `${TOPIC_INDEX_HEADING}\n${indexLines.join("\n").trimEnd()}` : "";
+  if (!existingBefore && /^#[ \t]+/.test(add)) {
+    return `${[add, index, after.trim()].filter(Boolean).join("\n\n")}\n`;
+  }
+  let body = existingBefore || `# ${defaultTitle}`;
   // New facts land under a dedicated heading instead of silently joining whatever section happens to be last.
   const startsWithHeading = /^#{1,3}\s/.test(add);
   const lastHeading = [...body.matchAll(/^##\s+.*$/gm)].pop()?.[0]?.trim() || "";
@@ -1136,7 +1186,6 @@ export function appendToMemoryBody(memoryMd, addition, projectName = "", { headi
     body = `${body}\n\n${RECENT_ADDITIONS_HEADING}`;
   }
   body = `${body}\n\n${add}`;
-  const index = hasIndex ? `${TOPIC_INDEX_HEADING}\n${indexLines.join("\n").trimEnd()}` : "";
   return `${[body, index, after.trim()].filter(Boolean).join("\n\n")}\n`;
 }
 
@@ -1276,8 +1325,8 @@ export async function applyMemoryPatch(
     if (userAppend) {
       const readableUser = resolveUserFileForReadSync(paths);
       const prev = readableUser ? await readFile(readableUser, "utf8").catch(() => "") : "";
-      const base = prev.trim() ? prev.trimEnd() : "# User Memory";
-      await atomicWriteText(paths.userFile, `${base}\n\n${redactSecrets(userAppend)}\n`, { dataDir: paths.dataDir });
+      const next = appendToUserBody(prev, redactSecrets(userAppend));
+      await atomicWriteText(paths.userFile, next, { dataDir: paths.dataDir });
       applied.userUpdated = true;
     }
 

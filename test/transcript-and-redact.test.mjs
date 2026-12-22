@@ -301,9 +301,26 @@ test("parseJsonResponse validates schema strictly and formatTurnsWithCount / bui
   assert.deepEqual(parsed.topics, []);
 
   assert.equal(parseJsonResponse('{"noop": true, "reason": "nothing new"}').noop, true);
+  // Models following "omit/null all file fields" may emit `"topics": null`; accept null as empty array.
+  const nullTopicsNoop = parseJsonResponse(
+    '{"noop": true, "reason": "nothing new", "user_append": null, "memory_append": null, "topics": null}',
+    { additiveOnly: true },
+  );
+  assert.equal(nullTopicsNoop.noop, true);
+  assert.deepEqual(nullTopicsNoop.topics, []);
+  const nullTopicsAppend = parseJsonResponse(
+    '{"noop": false, "reason": "saved", "memory_append": "- key fact", "topics": null}',
+    { additiveOnly: true },
+  );
+  assert.equal(nullTopicsAppend.noop, false);
+  assert.equal(nullTopicsAppend.memory_append, "- key fact");
+  assert.deepEqual(nullTopicsAppend.topics, []);
 
   // Reject error envelopes or invalid schemas so worker preserves pendingTurns
   assert.throws(() => parseJsonResponse('{"error": "rate_limited"}'), /Invalid patch schema/);
+  assert.throws(() => parseJsonResponse('{"noop": false, "topics": null}'), /Invalid patch schema/);
+  assert.throws(() => parseJsonResponse('{"noop": true, "topics": {}}'), /`topics` must be an array or null/);
+  assert.throws(() => parseJsonResponse('{"noop": true, "topics": "none"}'), /`topics` must be an array or null/);
   assert.throws(() => parseJsonResponse('{"noop": false, "memory_md": 123}'), /memory_md/);
   assert.throws(
     () => parseJsonResponse('{"noop": false, "topics": [{"file": "a.md", "action": "destroy", "content": "x"}]}'),

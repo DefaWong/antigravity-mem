@@ -10,6 +10,7 @@ import { resolveProject } from "../src/project.mjs";
 import { parseJsonResponse } from "../src/prompts.mjs";
 import {
   appendToMemoryBody,
+  appendToUserBody,
   applyMemoryPatch,
   composeTopicContent,
   getProjectPaths,
@@ -41,6 +42,21 @@ test("composeTopicContent manages description frontmatter across write and appen
 
   // Legacy files without frontmatter stay plain until a description is supplied.
   assert.equal(composeTopicContent({ existing: "## Old\n- a\n", content: "- b", mode: "append" }), "## Old\n- a\n\n- b\n");
+
+  // Appending to a topic with a duplicate leading H1 strips the repeated title; a distinct leading H1 is demoted to H2.
+  const h1Topic = composeTopicContent({ content: "# Deploy\n\n- step 1", description: "Deploy steps" });
+  assert.equal(
+    composeTopicContent({ existing: h1Topic, content: "# Deploy\n\n## Rollback\n- step 2", mode: "append" }),
+    "---\ndescription: Deploy steps\n---\n\n# Deploy\n\n- step 1\n\n## Rollback\n- step 2\n",
+  );
+  assert.equal(
+    composeTopicContent({ existing: h1Topic, content: "# Extra Notes\n- step 3", mode: "append" }),
+    "---\ndescription: Deploy steps\n---\n\n# Deploy\n\n- step 1\n\n## Extra Notes\n- step 3\n",
+  );
+  assert.equal(
+    composeTopicContent({ existing: h1Topic, content: "# Deploy", mode: "append" }),
+    h1Topic,
+  );
 });
 
 test("rebuildTopicIndex generates the index from topics, reusing legacy descriptions and preserving other content", async () => {
@@ -81,6 +97,38 @@ test("appendToMemoryBody inserts above the Topic Index under Recent Additions", 
   assert.match(twice, /- b\n\n- c\n\n## Topic Index/);
   assert.equal(appendToMemoryBody("", "- first", "Proj"), "# Proj Project Memory\n\n## Recent Additions\n\n- first\n");
   assert.equal(appendToMemoryBody(base, "- raw", "P", { heading: false }), "# P\n\n## Access\n\n- a\n\n- raw\n\n## Topic Index\n\n- [x.md](topics/x.md) — X\n");
+
+  // Duplicate or default leading H1 is stripped on append; distinct H1 is demoted to H2 so MEMORY.md keeps a single H1.
+  const projBase = "# DemoApp Project Memory\n\n## Access\n\n- a\n\n## Topic Index\n\n- [x.md](topics/x.md) — X\n";
+  assert.equal(
+    appendToMemoryBody(projBase, "# DemoApp Project Memory\n\n## Workflows\n\n- b", "DemoApp", { heading: false }),
+    "# DemoApp Project Memory\n\n## Access\n\n- a\n\n## Workflows\n\n- b\n\n## Topic Index\n\n- [x.md](topics/x.md) — X\n",
+  );
+  assert.equal(
+    appendToMemoryBody(projBase, "# DemoApp Project Memory\n\n- bare bullet", "DemoApp"),
+    "# DemoApp Project Memory\n\n## Access\n\n- a\n\n## Recent Additions\n\n- bare bullet\n\n## Topic Index\n\n- [x.md](topics/x.md) — X\n",
+  );
+  assert.equal(
+    appendToMemoryBody(projBase, "# Extra Section\n\n- c", "DemoApp", { heading: false }),
+    "# DemoApp Project Memory\n\n## Access\n\n- a\n\n## Extra Section\n\n- c\n\n## Topic Index\n\n- [x.md](topics/x.md) — X\n",
+  );
+  assert.equal(appendToMemoryBody(projBase, "# DemoApp Project Memory", "DemoApp", { heading: false }), projBase);
+  assert.equal(appendToMemoryBody("", "# Custom Memory\n\n- first", "Proj"), "# Custom Memory\n\n- first\n");
+
+  // USER.md append also strips duplicate/generic H1 headings and demotes distinct leading H1s.
+  assert.equal(
+    appendToUserBody("# User Preferences\n\n- a\n", "# User Preferences\n\n## Style\n- b", { defaultHeading: false }),
+    "# User Preferences\n\n- a\n\n## Style\n- b\n",
+  );
+  assert.equal(
+    appendToUserBody("# User Preferences\n\n- a\n", "# User Memory\n\n- b"),
+    "# User Preferences\n\n- a\n\n- b\n",
+  );
+  assert.equal(
+    appendToUserBody("# User Preferences\n\n- a\n", "# Extra\n- c"),
+    "# User Preferences\n\n- a\n\n## Extra\n- c\n",
+  );
+  assert.equal(appendToUserBody("", "# User Preferences\n\n- a"), "# User Preferences\n\n- a\n");
 });
 
 test("MCP topic writes keep the Topic Index in sync and survive a full MEMORY.md rewrite", async () => {
@@ -96,9 +144,11 @@ test("MCP topic writes keep the Topic Index in sync and survive a full MEMORY.md
     assert.equal(mem(), "# Memory\n- Fact A\n\n## Topic Index\n\n- [deploy-workflow.md](topics/deploy-workflow.md) — How to deploy via deploy-host\n");
     assert.match(readFileSync(join(proj.topicsDir, "deploy-workflow.md"), "utf8"), /^---\ndescription: How to deploy via deploy-host\n---\n\n## Deploy/);
 
-    // Appending to MEMORY.md lands above the index.
+    // Appending to MEMORY.md lands above the index and strips any repeated top-level H1 heading.
     await executeTool("memory_write", { scope: "project", mode: "append", content: "- Fact B", cwd: repoDir }, { env });
     assert.equal(mem(), "# Memory\n- Fact A\n\n- Fact B\n\n## Topic Index\n\n- [deploy-workflow.md](topics/deploy-workflow.md) — How to deploy via deploy-host\n");
+    await executeTool("memory_write", { scope: "project", mode: "append", content: "# Memory\n\n## Extra\n- Fact B2", cwd: repoDir }, { env });
+    assert.equal(mem(), "# Memory\n- Fact A\n\n- Fact B\n\n## Extra\n- Fact B2\n\n## Topic Index\n\n- [deploy-workflow.md](topics/deploy-workflow.md) — How to deploy via deploy-host\n");
 
     // A full rewrite that forgets the index gets it back.
     await executeTool("memory_write", { scope: "project", mode: "write", content: "# Memory\n- Only C", cwd: repoDir }, { env });

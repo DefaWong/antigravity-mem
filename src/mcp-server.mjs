@@ -20,6 +20,7 @@ import { resolveExtractionDiagnostics } from "./runner/index.mjs";
 import { isEntrypoint } from "./runtime.mjs";
 import {
   appendToMemoryBody,
+  appendToUserBody,
   assertWithinDataDir,
   atomicWriteText,
   clearPendingForAgent,
@@ -514,9 +515,7 @@ export async function executeTool(name, args = {}, { env = process.env } = {}) {
           const merged =
             scope === "project"
               ? appendToMemoryBody(prev, clean, project.name, { heading: false })
-              : prev.trim()
-                ? `${prev.trimEnd()}\n\n${clean}`
-                : clean;
+              : appendToUserBody(prev, clean, { defaultHeading: false });
           await atomicWriteText(target, merged, { dataDir: paths.dataDir });
         } else {
           await atomicWriteText(target, clean, { dataDir: paths.dataDir });

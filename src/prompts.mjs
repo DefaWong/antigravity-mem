@@ -123,7 +123,7 @@ WHAT NOT TO REMEMBER (STRONG ANTI-BLOAT FILTER):
 - Transient task progress, greetings, generic programming knowledge, or routine Q&A/code-review back-and-forth.
 - One-off task instructions promoted into global preferences: e.g. if the user said "show me the plan before editing this", do NOT promote that to a standing user preference unless they explicitly said it applies generally.
 - Unverified proposals/hypotheses/early guesses (especially if later corrected in the same turn!), or secrets, API keys, tokens, passwords, and private credentials.
-- If there is nothing truly new, non-obvious, and durable worth recording, set \`"noop": true\` and omit/null all file fields.
+- If there is nothing truly new, non-obvious, and durable worth recording, set \`"noop": true\`, set \`user_append\` / \`memory_append\` to \`null\`, and set \`"topics": []\` (or omit them).
 
 UPDATE DISCIPLINE:
 - Be ruthlessly concise: 1–3 crisp bullets per new fact, not multi-paragraph essays.
@@ -262,8 +262,8 @@ export function parseJsonResponse(rawText, { additiveOnly = false, userOnly = fa
       throw new Error(`Invalid patch schema: \`${field}\` must be a string or null`);
     }
   }
-  if (parsed.topics !== undefined && !Array.isArray(parsed.topics)) {
-    throw new Error("Invalid patch schema: `topics` must be an array");
+  if (parsed.topics !== undefined && parsed.topics !== null && !Array.isArray(parsed.topics)) {
+    throw new Error("Invalid patch schema: `topics` must be an array or null");
   }
 
   const topics = [];

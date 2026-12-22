@@ -39,7 +39,7 @@ import {
   sanitizeTopicFilename,
 } from "./store.mjs";
 
-const SERVER_INFO = { name: "antigravity-mem", version: "0.6.0" };
+const SERVER_INFO = { name: "antigravity-mem", version: "0.6.1" };
 const SUPPORTED_PROTOCOL_VERSIONS = new Set(["2025-06-18", "2025-03-26", "2024-11-05"]);
 
 export const TOOL_DEFINITIONS = [

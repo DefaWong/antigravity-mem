@@ -1,6 +1,6 @@
 {
   "name": "antigravity-mem",
-  "version": "0.6.2",
+  "version": "0.6.3",
   "description": "Lightweight, file-native auto-memory and Auto Dream plugin for Google Antigravity.",
   "type": "module",
   "engines": {

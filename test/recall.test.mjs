@@ -779,3 +779,102 @@ test("recall separates multi-section file metadata from section-own terms, scrub
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("recall keeps file-name terms for every section, indexes `zip`, and never ranks a lone long-query hit above a multi-concept one", () => {
+  const dir = mkdtempSync(join(tmpdir(), "agm-recall-stem-"));
+  try {
+    writeFileSync(
+      join(dir, "relayd-routing.md"),
+      [
+        "---",
+        "description: Client routing notes",
+        "---",
+        "",
+        "## Overview",
+        "- relayd is the tunnel client used on lab routers.",
+        "",
+        "## Failover",
+        "- The backup uplink takes over after three missed probes.",
+      ].join("\n"),
+    );
+    writeFileSync(
+      join(dir, "export-archive.md"),
+      [
+        "---",
+        "description: 数据导出归档流程（out/*.zip）",
+        "---",
+        "",
+        "## 归档范围",
+        "- 归档写入 out 目录，仅包含汇总表格。",
+        "",
+        "## 导出与核对步骤",
+        "- 导出后抽样核对行数与校验和。",
+      ].join("\n"),
+    );
+    for (let i = 1; i <= 6; i += 1) {
+      writeFileSync(join(dir, `note-${i}.md`), `## Note ${i}\n\nOperational content number ${i} about widgets and gadgets.\n`);
+    }
+    const candidates = loadRecallCandidates(dir);
+
+    // A sibling section mentioning `relayd` must not strip the file-name signal from the section that answers the question.
+    assert.equal(
+      selectRelevantSections("relayd failover 怎么配置", candidates).selected[0]?.id,
+      "relayd-routing.md#Failover",
+    );
+    assert.ok(
+      selectRelevantSections("导出一份 zip", candidates).selected.some((c) => c.file === "export-archive.md"),
+      "`zip` is a real topic word, not path boilerplate",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+
+  const mk = (id, heading, body) => {
+    const headingTerms = new Set(tokenize(heading));
+    return { id, file: id, heading, body, headingTerms, titleTerms: headingTerms, terms: [...tokenize(heading), ...tokenize(heading), ...tokenize(body)] };
+  };
+  const pool = [
+    mk("lone", "box01 rack", "box01 sits beside the printer"),
+    ...[1, 2, 3, 4, 5, 6, 7].map((i) => mk(`n${i}`, `Note ${i}`, "operational content about widgets gadgets")),
+  ];
+  const filler = Array.from(
+    { length: 100 },
+    (_, i) => `q${String.fromCharCode(97 + (i % 26))}${String.fromCharCode(97 + Math.floor(i / 26))}x`,
+  ).join(" ");
+  assert.deepEqual(selectRelevantSections("box01", pool).selected.map((c) => c.id), ["lone"]);
+  assert.deepEqual(
+    selectRelevantSections(`box01 ${filler}`, pool).selected,
+    [],
+    "the single-identifier exemption must scale with query length like the regular floor",
+  );
+});
+
+test("recall matches shortened build and model numbers without indexing IP octets", () => {
+  assert.ok(tokenize("2.4.615").includes("615"));
+  assert.ok(tokenize("v2.4.615").includes("615"));
+  assert.ok(tokenize("2.4.615_alpha").includes("615"));
+  assert.ok(tokenize("XG4100").includes("4100"));
+  assert.ok(tokenize("615 build").includes("615"));
+  assert.ok(!tokenize("port 53 on v2").includes("53"));
+  for (const ip of ["198.51.100.200", "198.51.100.200/24"]) {
+    assert.ok(!tokenize(ip).some((t) => /^\d{1,3}$/.test(t)), `${ip} octets should not be indexed`);
+  }
+
+  const dir = mkdtempSync(join(tmpdir(), "agm-recall-num-"));
+  try {
+    writeFileSync(
+      join(dir, "xg4100-compat.md"),
+      "## XG4100 build notes\n\n- Build 2.4.615 must keep the vendor kernel modules from 2.4.610.\n",
+    );
+    for (let i = 1; i <= 6; i += 1) {
+      writeFileSync(join(dir, `note-${i}.md`), `## Note ${i}\n\nOperational content number ${i} about widgets and gadgets.\n`);
+    }
+    const candidates = loadRecallCandidates(dir);
+    assert.deepEqual(
+      selectRelevantSections("能不能做一个 4100 的 615 版本", candidates).selected.map((c) => c.file),
+      ["xg4100-compat.md"],
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

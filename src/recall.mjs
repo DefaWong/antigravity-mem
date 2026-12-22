@@ -48,7 +48,7 @@ const EN_STOPWORDS = new Set(
     "all any some each every there here about again more most other such only own same now new get got let " +
     "make made use used using want need like look see show tell help ok okay hi hello hey " +
     "id app bug fix issue way case part still really actually " +
-    "com org net io www tar gz tgz zip users downloads desktop tmp usr var etc"
+    "com org www tar gz tgz users downloads tmp usr"
   ).split(/\s+/),
 );
 
@@ -75,6 +75,10 @@ const CJK_PARTICLE_SPLIT = /[的了着吗么呢吧啊呀哦哇嘛啦诶]/g;
 const LATIN_WORD = /[A-Za-z0-9]+(?:[._\-/][A-Za-z0-9]+)*/g;
 const DOTTED_VERSION = /^v(\d+(?:\.\d+)+)$/i;
 const DECIMAL_WITH_UNIT = /^\d+(?:\.\d+)+[a-z]*$/i;
+const IPV4_PREFIX = /^\d{1,3}(?:\.\d{1,3}){3}(?![.\d])/;
+// People shorten `2.4.615` to `615` and `XG4100` to `4100`, so those numbers are indexed on their own too.
+const VERSION_BUILD_NUMBER = /\.(\d{3,})$/;
+const MODEL_NUMBER = /^[a-z]{1,3}(\d{4,})[a-z]?$/;
 
 /**
  * Split camelCase / PascalCase / acronym+word boundaries in linear O(n) time
@@ -95,7 +99,7 @@ export function splitCamelCase(token) {
 
 function isIndexableLatinPart(part) {
   if (part.length < 2) return false;
-  if (/^\d+$/.test(part) && part.length < 4) return false;
+  if (/^\d+$/.test(part) && part.length < 3) return false;
   return !EN_STOPWORDS.has(part);
 }
 
@@ -128,21 +132,29 @@ export function tokenizeDetailed(text) {
       emitted.add(term);
       tokens.push({ term, concept, isFull });
     };
+    const isIp = IPV4_PREFIX.test(rawWord);
+    const buildNumber = isIp ? null : word.match(VERSION_BUILD_NUMBER);
     const verMatch = rawWord.match(DOTTED_VERSION);
     if (verMatch) {
       emit(word, true);
       emit(verMatch[1].toLowerCase(), true);
+      if (buildNumber) emit(buildNumber[1]);
       continue;
     }
     if (DECIMAL_WITH_UNIT.test(rawWord)) {
       if (word.length >= 3) emit(word, true);
+      if (buildNumber) emit(buildNumber[1]);
       continue;
     }
     const rawParts = rawWord.split(/[._\-/]+/).filter(Boolean);
     if (rawParts.length > 1 && word.length >= 3) emit(word, true);
     for (const rawPart of rawParts) {
       const lowerPart = rawPart.toLowerCase();
+      // Octets of `192.0.2.10/24` are not identifiers on their own.
+      if (isIp && /^\d{1,3}$/.test(lowerPart)) continue;
       if (isIndexableLatinPart(lowerPart)) emit(lowerPart, rawParts.length === 1 && lowerPart === word);
+      const modelNumber = lowerPart.match(MODEL_NUMBER);
+      if (modelNumber) emit(modelNumber[1]);
       const camelParts = splitCamelCase(rawPart);
       if (camelParts.length > 1) {
         for (const cp of camelParts) {
@@ -375,6 +387,11 @@ export function splitSections(markdown, fallbackTitle = "") {
   return sections;
 }
 
+/** File-name terms (`edge-gw.md` -> `edge-gw`, `edge`, `gw`): what the whole topic is about, so every section keeps them. */
+function tokenizeStem(stem) {
+  return new Set(tokenize(`${stem} ${stem.replace(/[-_]/g, " ")}`));
+}
+
 /**
  * Load all recall candidates (topic sections) for a project directory.
  */
@@ -408,6 +425,7 @@ export function loadRecallCandidates(topicsDir, { now = Date.now() } = {}) {
     const description = String(meta.description || "");
     const fileMetaTokens = tokenize(`${stem.replace(/[-_]/g, " ")} ${description}`);
     const fileMetaTerms = new Set(fileMetaTokens);
+    const stemTerms = tokenizeStem(stem);
     for (const section of splitSections(body, stem)) {
       if (section.body.length < 20) continue;
       const id = `${file}#${section.heading}`;
@@ -423,6 +441,7 @@ export function loadRecallCandidates(topicsDir, { now = Date.now() } = {}) {
         body: section.body,
         headingTerms,
         fileMetaTerms,
+        stemTerms,
         titleTerms: new Set([...headingTerms, ...fileMetaTerms]),
         terms,
         mtimeMs,
@@ -503,11 +522,12 @@ export function scoreSections(query, candidates) {
         const inHeading = c.headingTerms instanceof Set ? c.headingTerms.has(t) : Boolean(c.titleTerms?.has(t));
         const fieldMult = inHeading ? 1.18 : inMeta ? 1.16 : 1.0;
         const rawScore = w * (0.5 + sat) * fieldMult;
-        const isTitleHit = inHeading || (sectionCount === 1 && inMeta);
+        const isTitleHit = inHeading || (sectionCount === 1 && inMeta) || Boolean(c.stemTerms?.has(t));
         matched.push({ term: t, weight: w });
         matchedByTerm.set(t, { weight: w, rawScore, isTitleHit });
       } else if (inMeta) {
-        // Multi-section files only inherit a file-level metadata term when NO sibling section owns it directly.
+        // Multi-section files inherit file-name terms in every section, but a description term only when NO
+        // sibling section owns it directly.
         if (sectionCount === 1) {
           const docFreq = df.get(t) || 1;
           const w = idfDenom > 0 ? Math.log(1 + N / docFreq) / idfDenom : 1;
@@ -515,7 +535,7 @@ export function scoreSections(query, candidates) {
           const rawScore = w * (0.5 + sat) * 1.16;
           matched.push({ term: t, weight: w });
           matchedByTerm.set(t, { weight: w, rawScore, isTitleHit: true });
-        } else if (!ownSet?.has(t)) {
+        } else if (c.stemTerms?.has(t) || !ownSet?.has(t)) {
           const docFreq = df.get(t) || 1;
           const w = idfDenom > 0 ? Math.log(1 + N / docFreq) / idfDenom : 1;
           const rawScore = w * 0.85;
@@ -580,7 +600,7 @@ function passesFloor(candidate, cfg, queryConceptCount = 0) {
   if (candidate.hasSpecificCjkPhrase && candidate.score >= floor) return true;
   // A lone matched term must be a specific identifier that is rare in the corpus (e.g. `box01`, `remote_exec.py`).
   const specific = candidate.matched.some((m) => m.weight >= 0.75 && isSpecificToken(m.term));
-  return specific && candidate.score >= cfg.minScore * 0.75 * Math.min(longScale, 1.35);
+  return specific && candidate.score >= scaledMinScore * 0.75;
 }
 
 /**
@@ -827,6 +847,7 @@ export async function searchMemories(
     const coveredLines = new Set();
     const fileMetaTokens = isTopic ? tokenize(`${stem.replace(/[-_]/g, " ")} ${description}`) : [];
     const fileMetaTerms = new Set(fileMetaTokens);
+    const stemTerms = isTopic ? tokenizeStem(stem) : new Set();
     for (let sIdx = 0; sIdx < sections.length; sIdx += 1) {
       const section = sections[sIdx];
       const startIdx = Math.max(0, Math.min(fileLines.length - 1, bodyOffsetLines + (section.startLine || 1) - 1));
@@ -847,6 +868,7 @@ export async function searchMemories(
         body: section.body,
         headingTerms,
         fileMetaTerms,
+        stemTerms,
         titleTerms: new Set([...headingTerms, ...fileMetaTerms]),
         terms,
         fileLines,

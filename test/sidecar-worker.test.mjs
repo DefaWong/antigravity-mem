@@ -128,7 +128,7 @@ test("end-to-end: Stop hook enqueues to live Sidecar -> ConversationService extr
   mkdirSync(brainDir, { recursive: true });
   mkdirSync(repoDir, { recursive: true });
 
-  const rpcMethods = [];
+  const rpcCalls = [];
   const server = createServer((req, res) => {
     let body = "";
     req.on("data", (c) => {
@@ -137,7 +137,7 @@ test("end-to-end: Stop hook enqueues to live Sidecar -> ConversationService extr
     req.on("end", () => {
       const method = req.url?.split("/").pop();
       const parsed = body ? JSON.parse(body) : {};
-      rpcMethods.push(method);
+      rpcCalls.push({ method, parsed });
 
       if (method === "CreateConversation") {
         const tempId = "sidecar-temp-conv-1";
@@ -233,8 +233,17 @@ test("end-to-end: Stop hook enqueues to live Sidecar -> ConversationService extr
 
     assert.equal(existsSync(topicPath), true, "Sidecar must extract and write topics/staging.md");
     assert.match(readFileSync(topicPath, "utf8"), /ssh staging-box/);
+    const rpcMethods = rpcCalls.map((c) => c.method);
     assert.ok(rpcMethods.includes("CreateConversation"));
-    assert.ok(!rpcMethods.includes("UpdateConversation"), "must not prematurely archive a running temp conversation");
+    const tagUpdates = rpcCalls.filter((c) => c.method === "UpdateConversation");
+    assert.ok(
+      tagUpdates.some((c) => c.parsed?.annotations?.tags?.includes("proactive")),
+      "should mirror silent proactive tag into annotations.tags",
+    );
+    assert.ok(
+      !tagUpdates.some((c) => c.parsed?.annotations?.archived === true),
+      "must not prematurely archive a running temp conversation",
+    );
     assert.ok(rpcMethods.includes("DeleteConversation"));
 
     await daemon.stop();

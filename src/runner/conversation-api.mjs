@@ -3,6 +3,8 @@ import { join } from "node:path";
 import { registerInternalSession } from "../internal-guard.mjs";
 import { readFinalAssistantReply, resolveBrainDir, transcriptPathForConversation } from "../transcript.mjs";
 
+const INTERNAL_CONVERSATION_TAGS = ["antigravity-mem", "internal", "proactive", "proactive_internal_scan"];
+
 function createAbortError(message = "ConversationService call aborted") {
   const err = new Error(message);
   err.name = "AbortError";
@@ -119,7 +121,7 @@ export async function runViaConversationApi({
     {
       title: "[antigravity-mem] background sync",
       model: model || config.extractModel || "flash",
-      tags: ["antigravity-mem", "internal"],
+      tags: INTERNAL_CONVERSATION_TAGS,
       prompt: [{ text: prompt }],
     },
     15_000,
@@ -136,6 +138,24 @@ export async function runViaConversationApi({
     // Do NOT archive before the cascade finishes: starting in Antigravity 2.41.0, archiving a running
     // conversation immediately cancels it (StopLoadedTree) before PLANNER_RESPONSE can be produced.
     await registerInternalSession(paths.internalSessionsFile, conversationId);
+
+    // Mirror internal tags into `annotations.tags` (best-effort) so Antigravity Desktop suppresses
+    // "Agent finished" OS notifications, sounds, and sidebar/search noise for ephemeral background turns.
+    // Unlike `annotations.archived: true`, updating `annotations.tags` does not cancel a running turn.
+    await callConversationRpc(
+      lsAddress,
+      csrfToken,
+      "UpdateConversation",
+      {
+        conversationId,
+        annotations: { tags: INTERNAL_CONVERSATION_TAGS },
+      },
+      5_000,
+      signal,
+    ).catch((err) => {
+      if (signal?.aborted) throw err;
+      logger?.warn?.("tag_temp_conversation_failed", { conversationId, err: err?.message });
+    });
 
     const deadline = Date.now() + (config.runnerTimeoutMs || 90_000);
     const pollMs = Math.max(250, Number(config.pollIntervalMs || 600));

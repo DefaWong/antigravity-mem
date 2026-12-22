@@ -427,6 +427,7 @@ test("runViaConversationApi creates, polls without premature archive, reads tran
   const rpcCalls = [];
   let pollCount = 0;
 
+  let failTagUpdate = false;
   const server = createServer((req, res) => {
     let body = "";
     req.on("data", (chunk) => {
@@ -436,6 +437,12 @@ test("runViaConversationApi creates, polls without premature archive, reads tran
       const method = req.url?.split("/").pop();
       const parsed = body ? JSON.parse(body) : {};
       rpcCalls.push({ method, csrf: req.headers["x-antigravity-csrf-token"], parsed });
+
+      if (method === "UpdateConversation" && failTagUpdate && parsed.annotations?.tags && !parsed.annotations?.archived) {
+        res.statusCode = 500;
+        res.end("tag update unavailable");
+        return;
+      }
 
       if (method === "CreateConversation") {
         const tempId = "temp-worker-conv-999";
@@ -487,15 +494,40 @@ test("runViaConversationApi creates, polls without premature archive, reads tran
     assert.equal(reply, '{"noop": true, "reason": "ok"}');
     assert.deepEqual(
       rpcCalls.map((c) => c.method),
-      ["CreateConversation", "GetConversation", "GetConversation", "DeleteConversation"],
+      ["CreateConversation", "UpdateConversation", "GetConversation", "GetConversation", "DeleteConversation"],
     );
     assert.equal(rpcCalls[0].csrf, "test-csrf-token");
-    assert.equal(rpcCalls[3].parsed.conversationId, "temp-worker-conv-999");
+    assert.ok(rpcCalls[0].parsed.tags.includes("proactive"));
+    assert.ok(rpcCalls[0].parsed.tags.includes("proactive_internal_scan"));
+    assert.equal(rpcCalls[1].parsed.conversationId, "temp-worker-conv-999");
+    assert.ok(rpcCalls[1].parsed.annotations.tags.includes("proactive"));
+    assert.ok(rpcCalls[1].parsed.annotations.tags.includes("proactive_internal_scan"));
+    assert.equal(rpcCalls[1].parsed.annotations.archived, undefined, "must not prematurely archive a running temp conversation");
+    assert.equal(rpcCalls[4].parsed.conversationId, "temp-worker-conv-999");
 
     // Verify internal session ID was registered to prevent recursion
     const registry = JSON.parse(readFileSync(paths.internalSessionsFile, "utf8"));
     assert.ok(registry["temp-worker-conv-999"] > 0);
     assert.equal(readdirSync(paths.stateDir).includes("internal-sessions.json"), true);
+
+    // Best-effort tagging failure must never abort extraction
+    rpcCalls.length = 0;
+    pollCount = 0;
+    failTagUpdate = true;
+    const resilientReply = await runViaConversationApi({
+      prompt: `${INTERNAL_SENTINEL}\nSurvive tag update error`,
+      model: "flash",
+      config,
+      paths,
+      sourceTranscriptPath: join(brainDir, "user-conv-1", ".system_generated", "logs", "transcript.jsonl"),
+      env,
+    });
+    failTagUpdate = false;
+    assert.equal(resilientReply, '{"noop": true, "reason": "ok"}');
+    assert.deepEqual(
+      rpcCalls.map((c) => c.method),
+      ["CreateConversation", "UpdateConversation", "GetConversation", "GetConversation", "DeleteConversation"],
+    );
 
     // When keepInternalConversations is true, archive ONLY after polling finishes (never before) and skip DeleteConversation
     rpcCalls.length = 0;
@@ -511,10 +543,11 @@ test("runViaConversationApi creates, polls without premature archive, reads tran
     assert.equal(keptReply, '{"noop": true, "reason": "ok"}');
     assert.deepEqual(
       rpcCalls.map((c) => c.method),
-      ["CreateConversation", "GetConversation", "GetConversation", "UpdateConversation"],
+      ["CreateConversation", "UpdateConversation", "GetConversation", "GetConversation", "UpdateConversation"],
     );
-    assert.equal(rpcCalls[3].parsed.conversationId, "temp-worker-conv-999");
-    assert.equal(rpcCalls[3].parsed.annotations.archived, true);
+    assert.equal(rpcCalls[1].parsed.annotations.archived, undefined);
+    assert.equal(rpcCalls[4].parsed.conversationId, "temp-worker-conv-999");
+    assert.equal(rpcCalls[4].parsed.annotations.archived, true);
 
     // Even if registerInternalSession fails immediately after CreateConversation, DeleteConversation MUST still fire
     rpcCalls.length = 0;
